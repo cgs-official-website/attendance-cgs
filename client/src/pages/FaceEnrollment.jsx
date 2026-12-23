@@ -2,7 +2,10 @@ import React, { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { getFaceEnrollmentStatus, enrollFace } from "../firebase";
+import {
+  getFaceEnrollmentStatus,
+  enrollFace
+} from "../firebase";
 import CameraCapture from "../components/CameraCapture";
 import {
   Shield,
@@ -53,7 +56,28 @@ export default function FaceEnrollment() {
   }, []);
 
   const isEnrolled = status?.enrollment_status === "enrolled";
-  const isAuthorized = Boolean(status?.metadata?.selfEnrollmentAuthorized);
+  const isAuthorized = Boolean(status?.metadata?.selfEnrollmentAuthorized || status?.selfEnrollmentAuthorized);
+  const isReenrollAuthorized = Boolean(
+    status?.metadata?.reenrollmentAuthorized || 
+    status?.reenrollmentAuthorized || 
+    status?.hasApprovedReenrollment
+  );
+  const hasApprovedReenrollment = isEnrolled && isReenrollAuthorized;
+  const canCapture = isAdmin || (!isEnrolled && isAuthorized) || hasApprovedReenrollment;
+
+  const handleCaptureClick = () => {
+    if (isEnrolled && !hasApprovedReenrollment && !isAdmin) {
+      showToast("Re-enrollment has not been enabled by an administrator. Please contact your manager or HR.", "warning");
+      return;
+    }
+
+    if (!consentAgreed) {
+      showToast("Please acknowledge and check the biometric consent before proceeding.", "warning");
+      return;
+    }
+
+    setShowCamera(true);
+  };
 
   const handleCaptureComplete = async (imageBase64) => {
     if (!consentAgreed) {
@@ -62,8 +86,14 @@ export default function FaceEnrollment() {
     }
     setSubmitting(true);
     try {
-      await enrollFace(imageBase64, true);
-      showToast("Reference face enrolled successfully! You can now verify attendance with selfie capture.", "success");
+      const res = await enrollFace(imageBase64, true);
+      const isRepl = res?.mode === "replacement" || isEnrolled;
+      showToast(
+        isRepl
+          ? "Reference face template replaced successfully! Your updated face template is now active."
+          : "Reference face enrolled successfully! You can now verify attendance with selfie capture.",
+        "success"
+      );
       setShowCamera(false);
       setConsentAgreed(false);
       await fetchStatus();
@@ -190,6 +220,30 @@ export default function FaceEnrollment() {
           </div>
         )}
 
+        {isEnrolled && !canCapture && (
+          <div className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs text-amber-600 dark:text-amber-400 space-y-1.5">
+            <p className="font-bold flex items-center gap-1.5">
+              <Lock size={14} />
+              <span>Re-Enrollment Authorization Required</span>
+            </p>
+            <p>
+              Your facial reference template is currently enrolled. Re-enrollment must be authorized by an administrator or HR. Once an administrator enables re-enrollment for your account, you will be able to capture and update your face template here.
+            </p>
+          </div>
+        )}
+
+        {isEnrolled && canCapture && (
+          <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-xs text-emerald-600 dark:text-emerald-400 space-y-1.5">
+            <p className="font-bold flex items-center gap-1.5">
+              <CheckCircle2 size={14} />
+              <span>Re-Enrollment Access Granted</span>
+            </p>
+            <p>
+              An administrator has granted you access to re-enroll your reference face template. Check the biometric consent below and click "Re-Enroll Reference Template" to capture your updated face.
+            </p>
+          </div>
+        )}
+
         {/* Consent Section */}
         <div className="p-4 rounded-xl bg-bg-hover/50 border border-border-card space-y-3">
           <div className="flex items-start gap-3">
@@ -217,14 +271,8 @@ export default function FaceEnrollment() {
 
           <button
             type="button"
-            onClick={() => {
-              if (!consentAgreed) {
-                showToast("Please acknowledge and check the biometric consent before proceeding.", "warning");
-                return;
-              }
-              setShowCamera(true);
-            }}
-            disabled={!isAuthorized && !isEnrolled}
+            onClick={handleCaptureClick}
+            disabled={!canCapture}
             className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-brand-primary text-white text-xs font-bold hover:bg-brand-hover transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
           >
             <Camera size={15} />

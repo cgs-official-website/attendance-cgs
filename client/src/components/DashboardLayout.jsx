@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { Link, useNavigate, useLocation, useSearchParams } from "react-router-dom";
 import { usePermissions } from '../hooks/usePermissions';
@@ -36,9 +36,11 @@ import { Mailbox, AlertTriangle, Check, ShieldAlert,
   IndianRupee,
   Link2,
   Globe,
+  Globe2,
   LifeBuoy,
   Settings,
-  ShieldCheck
+  ShieldCheck,
+  CalendarCheck
 } from "lucide-react";
 import Logo from "./Logo";
 import logoImg from "../assets/zuna-logo.png";
@@ -54,8 +56,7 @@ import {
   subscribeToDmThreads,
   subscribeToNotifications,
   markNotificationRead,
-  createNotification,
-  updateTaskWarningSent,
+  deleteNotification,
   getCompanies,
   listenToCompany,
   subscribeToRegularizationRequests
@@ -172,6 +173,44 @@ export default function DashboardLayout({ children }) {
 
   // Notice board, rules & notification states
   const [showNotifications, setShowNotifications] = useState(false);
+  const [notifFilter, setNotifFilter] = useState("all"); // 'all', 'unread', 'tasks', 'attendance', 'leaves'
+
+  const formatNotifDateTime = (item) => {
+    const raw = item?.timestamp || item?.createdAt || item?.created_at || item?.updatedAt || item?.updated_at || item?.date;
+    if (!raw) return "";
+    const d = new Date(raw);
+    if (isNaN(d.getTime())) return "";
+
+    const now = new Date();
+    const isToday = d.toDateString() === now.toDateString();
+    
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    const isYesterday = d.toDateString() === yesterday.toDateString();
+
+    const timeStr = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    const dateStr = d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
+
+    if (isToday) {
+      return `Today, ${timeStr}`;
+    }
+    if (isYesterday) {
+      return `Yesterday, ${timeStr}`;
+    }
+    return `${dateStr} • ${timeStr}`;
+  };
+
+  const handleDeleteSystemNotif = async (e, id) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      await deleteNotification(id);
+      setSystemNotifications(prev => prev.filter(n => n.id !== id));
+      showToast("Notification deleted.", "success");
+    } catch (err) {
+      console.error("Delete notif error:", err);
+    }
+  };
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [rules, setRules] = useState("");
   const [leaveRequestsList, setLeaveRequestsList] = useState([]);
@@ -315,14 +354,53 @@ export default function DashboardLayout({ children }) {
     };
   }, [currentUser]);
 
-  // Subscribe to system notifications
+  // Subscribe to system notifications and pop up every notification once on screen
+  const poppedNotifIdsRef = useRef(new Set());
+  const isInitialNotifLoadRef = useRef(true);
+
   useEffect(() => {
     if (!currentUser) return;
     const unsub = subscribeToNotifications(currentUser.uid, (data) => {
       setSystemNotifications(data);
+
+      if (Array.isArray(data)) {
+        if (isInitialNotifLoadRef.current) {
+          isInitialNotifLoadRef.current = false;
+          // On first load, remember existing notifications; if any unread notification was created in the last 60s, pop it once
+          data.forEach(n => {
+            const id = n.id || n._id;
+            if (!id) return;
+            const notifTime = new Date(n.created_at || n.createdAt || 0).getTime();
+            const isVeryRecent = (Date.now() - notifTime) < 60000;
+            const alreadySeen = sessionStorage.getItem(`seen_toast_${id}`);
+
+            if (isVeryRecent && !n.read && !alreadySeen) {
+              sessionStorage.setItem(`seen_toast_${id}`, "true");
+              poppedNotifIdsRef.current.add(id);
+              const toastType = n.type === "error" ? "error" : n.type === "warning" ? "warning" : n.type === "success" ? "success" : "info";
+              showToast(`${n.title}: ${n.message}`, toastType, 5000);
+            } else {
+              poppedNotifIdsRef.current.add(id);
+            }
+          });
+        } else {
+          // On subsequent updates: pop up every newly arrived notification once
+          data.forEach(n => {
+            const id = n.id || n._id;
+            if (!id || poppedNotifIdsRef.current.has(id)) return;
+            poppedNotifIdsRef.current.add(id);
+            sessionStorage.setItem(`seen_toast_${id}`, "true");
+
+            if (!n.read) {
+              const toastType = n.type === "error" ? "error" : n.type === "warning" ? "warning" : n.type === "success" ? "success" : "info";
+              showToast(`${n.title}: ${n.message}`, toastType, 5000);
+            }
+          });
+        }
+      }
     });
     return () => unsub();
-  }, [currentUser]);
+  }, [currentUser, showToast]);
 
   // Compute unseen notifications count
   useEffect(() => {
@@ -403,49 +481,13 @@ export default function DashboardLayout({ children }) {
     return unsub;
   }, [currentUser?.uid]);
 
-  // Check for missing hourly task reports
-  useEffect(() => {
-    if (!currentUser || !currentUser.tasks || currentUser.tasks.length === 0) return;
-
-    // Check every minute
-    const interval = setInterval(() => {
-      const activeTasks = currentUser.tasks.filter(t => !t.completed);
-      const now = Date.now();
-      
-      activeTasks.forEach(async (task) => {
-        const lastActionTime = new Date(task.lastReportedAt || task.assignedAt).getTime();
-        const hoursSinceAction = (now - lastActionTime) / (1000 * 60 * 60);
-        
-        // If more than 2 hours passed since last report/assignment
-        if (hoursSinceAction > 2) {
-          const lastWarningTime = task.lastWarningSentAt ? new Date(task.lastWarningSentAt).getTime() : 0;
-          const hoursSinceWarning = (now - lastWarningTime) / (1000 * 60 * 60);
-          
-          // Only send warning if we haven't sent one in the last 2 hours
-          if (hoursSinceWarning > 2) {
-            try {
-              await createNotification(
-                currentUser.uid,
-                "Missing Hourly Report",
-                `Reminder: You have not submitted an hourly update for task "${task.title}" in over 2 hours!`,
-                "warning",
-                "/dashboard?tab=tasks"
-              );
-              await updateTaskWarningSent(currentUser.uid, task.id);
-            } catch (err) {
-              console.error("Failed to send task warning notification", err);
-            }
-          }
-        }
-      });
-    }, 60000); // 1 minute interval
-
-    return () => clearInterval(interval);
-  }, [currentUser]);
+  // Backend ComplianceSupervisor is the single source of truth for 30-minute overdue & 60-minute absent notifications
+  // (delivered to both employee and admin via subscribeToNotifications).
 
   const handleOpenNotifications = () => {
-    setShowNotifications(!showNotifications);
-    if (!showNotifications && currentUser && currentUser.role !== "admin") {
+    const nextState = !showNotifications;
+    setShowNotifications(nextState);
+    if (nextState && currentUser) {
       const seen = {};
       activeNotifications.forEach(req => {
         seen[req.id] = req.status;
@@ -457,32 +499,51 @@ export default function DashboardLayout({ children }) {
 
   const handleSystemNotifClick = async (notif) => {
     if (!notif.read) {
+      setSystemNotifications(prev => prev.map(n => n.id === notif.id ? { ...n, read: true } : n));
       await markNotificationRead(notif.id);
     }
     if (notif.link) {
-      navigate(notif.link);
+      let targetLink = notif.link;
+      if (currentUser?.role === "admin" || currentUser?.role === "superadmin") {
+        if (targetLink === "/tasks" || targetLink === "/project-management" || targetLink.startsWith("/task")) {
+          targetLink = "/task-management";
+        }
+      }
+      navigate(targetLink);
       setShowNotifications(false);
     }
   };
 
   const handleMarkAllAsRead = async () => {
-    // 1. Mark system notifications
-    const unreadSystem = systemNotifications.filter(n => !n.read);
-    for (const notif of unreadSystem) {
-      await markNotificationRead(notif.id);
+    // 1. Mark system notifications optimistically in state
+    setSystemNotifications(prev => prev.map(n => ({ ...n, read: true })));
+
+    // 2. Call backend batch read-all endpoint
+    if (currentUser?.uid) {
+      try {
+        await apiFetch("/notifications/read-all", {
+          method: "POST",
+          body: JSON.stringify({ userId: currentUser.uid })
+        });
+      } catch (err) {
+        const unreadSystem = systemNotifications.filter(n => !n.read);
+        for (const notif of unreadSystem) {
+          await markNotificationRead(notif.id);
+        }
+      }
     }
     
-    // 2. Dismiss active leave/system request notifications
+    // 3. Dismiss active leave/system request notifications
     if (activeNotifications.length > 0) {
-      const currentDismissed = localStorage.getItem(`dismissed_leaves_${currentUser.uid}`);
+      const currentDismissed = localStorage.getItem(`dismissed_notifs_${currentUser.uid}`);
       const dismissedArr = currentDismissed ? JSON.parse(currentDismissed) : [];
       const updated = [...new Set([...dismissedArr, ...activeNotifications.map(req => req.id)])];
-      localStorage.setItem(`dismissed_leaves_${currentUser.uid}`, JSON.stringify(updated));
+      localStorage.setItem(`dismissed_notifs_${currentUser.uid}`, JSON.stringify(updated));
       setDismissedNotifs(updated);
     }
 
-    // 3. Clear leave request update count for regular users
-    if (currentUser && currentUser.role !== "admin") {
+    // 4. Clear seen leaves
+    if (currentUser) {
       const seen = {};
       activeNotifications.forEach(req => {
         seen[req.id] = req.status;
@@ -492,18 +553,72 @@ export default function DashboardLayout({ children }) {
     }
   };
 
-  const combinedNotifs = [
+  const rawCombinedNotifs = [
     ...systemNotifications.map(n => ({
       ...n,
       isSystemNotif: true,
-      sortDate: new Date(n.timestamp).getTime()
+      sortDate: new Date(n.timestamp || n.createdAt || n.created_at || Date.now()).getTime()
     })),
     ...activeNotifications.map(r => ({
       ...r,
       isLeaveNotif: true,
-      sortDate: new Date(r.updatedAt || r.createdAt).getTime()
+      sortDate: new Date(r.updatedAt || r.createdAt || Date.now()).getTime()
     }))
-  ].sort((a, b) => b.sortDate - a.sortDate);
+  ].sort((a, b) => (b.sortDate || 0) - (a.sortDate || 0));
+
+  // Deduplicate client-side: collapse identical notifications within the same 25-minute cycle,
+  // while preserving fresh notifications sent in subsequent 30-minute reporting cycles.
+  const seenNotifKeys = new Set();
+  const combinedNotifs = rawCombinedNotifs.filter(item => {
+    const rawTitle = (item.title || "").trim().toLowerCase();
+    let key;
+    if (rawTitle.includes("deadline completed") || rawTitle.includes("deadline finished") || rawTitle.includes("task assigned")) {
+      key = `title_${rawTitle}`;
+    } else if (rawTitle.includes("report overdue") || rawTitle.includes("marked absent")) {
+      const cycleBucket = Math.floor((item.sortDate || 0) / (25 * 60 * 1000));
+      key = `${rawTitle}_${(item.message || "").trim().toLowerCase()}_${cycleBucket}`;
+    } else {
+      key = `${rawTitle}_${(item.message || "").trim().toLowerCase()}`;
+    }
+    if (seenNotifKeys.has(key)) return false;
+    seenNotifKeys.add(key);
+    return true;
+  });
+
+  const isLeaveOrRequestNotif = (item) => {
+    if (item.isLeaveNotif) return true;
+    const text = `${item.title || ""} ${item.message || ""} ${item.type || ""}`.toLowerCase();
+    return text.includes("leave") || text.includes("permission") || text.includes("regulariz");
+  };
+
+  const isTaskNotif = (item) => {
+    if (isLeaveOrRequestNotif(item)) return false;
+    const text = `${item.title || ""} ${item.message || ""} ${item.type || ""}`.toLowerCase();
+    return text.includes("task") || text.includes("project") || text.includes("deadline") || text.includes("assign");
+  };
+
+  const isAttendanceNotif = (item) => {
+    if (isLeaveOrRequestNotif(item) || isTaskNotif(item)) return false;
+    const text = `${item.title || ""} ${item.message || ""} ${item.type || ""}`.toLowerCase();
+    return text.includes("attendance") || text.includes("absent") || text.includes("check") || text.includes("report") || text.includes("penalty") || text.includes("sla") || text.includes("shift") || text.includes("break") || text.includes("face") || text.includes("biometric");
+  };
+
+  const filteredNotifs = combinedNotifs.filter(item => {
+    if (notifFilter === "unread") {
+      if (item.isSystemNotif) return !item.read;
+      if (item.isLeaveNotif) {
+        const seenStr = localStorage.getItem(`seen_leaves_${currentUser?.uid}`);
+        const seen = seenStr ? JSON.parse(seenStr) : {};
+        const isNewUpdate = currentUser?.role !== "admin" && seen[item.id] !== item.status && item.status !== "pending";
+        return currentUser?.role === "admin" ? true : isNewUpdate;
+      }
+      return false;
+    }
+    if (notifFilter === "tasks") return isTaskNotif(item);
+    if (notifFilter === "attendance") return isAttendanceNotif(item);
+    if (notifFilter === "leaves") return isLeaveOrRequestNotif(item);
+    return true; // "all"
+  });
 
   const systemUnread = systemNotifications.filter(n => !n.read).length;
   const leaveUnread = currentUser?.role === "admin" ? activeNotifications.length : newUpdatesCount;
@@ -588,19 +703,8 @@ export default function DashboardLayout({ children }) {
   };
 
   const handleQuickCheckOut = async () => {
-    setLoadingAction(true);
-    try {
-      showToast("Fetching location...", "info", 1500);
-      const loc = await getGpsLocation();
-      await checkOut(currentUser.uid, loc);
-      showToast("Checked out successfully!", "success");
-      setShowQuickCheckModal(false);
-      window.location.reload();
-    } catch (err) {
-      showToast(err.message || "Quick check-out failed", "error");
-    } finally {
-      setLoadingAction(false);
-    }
+    setShowQuickCheckModal(false);
+    navigate("/dashboard?action=checkout");
   };
 
   const isAdmin = currentUser?.role === "admin" || currentUser?.email === "admin@teamcarrezza.com";
@@ -683,6 +787,15 @@ export default function DashboardLayout({ children }) {
         onClick: () => { navigate("/admin?tab=live"); setIsMobileOpen(false); }
       });
     }
+    if (isAdminUser || can("read", "AttendanceMonitoring") || can("read", "LiveActivity") || can("read", "Dashboard")) {
+      menuItems.push({
+        label: "Attendance Monitoring",
+        icon: CalendarCheck,
+        active: location.pathname === "/admin" && activeTabParam === "attendance-monitoring",
+        module: "attendance",
+        onClick: () => { navigate("/admin?tab=attendance-monitoring"); setIsMobileOpen(false); }
+      });
+    }
     if (isAdminUser || can("read", "EmployeeManagement")) {
       menuItems.push({
         label: "Staff Directory",
@@ -757,6 +870,13 @@ export default function DashboardLayout({ children }) {
         active: location.pathname === "/project-calendar",
         module: "projects",
         onClick: () => { navigate("/project-calendar"); setIsMobileOpen(false); }
+      },
+      {
+        label: "Task Management",
+        icon: CheckSquare,
+        active: location.pathname === "/task-management",
+        module: "tasks",
+        onClick: () => { navigate("/task-management"); setIsMobileOpen(false); }
       }
     );
 
@@ -861,23 +981,6 @@ export default function DashboardLayout({ children }) {
         badge: showTeamHubBadge ? realUnreadMessagesCount : null,
         module: "team-hub",
         onClick: () => { navigate("/team-hub"); setIsMobileOpen(false); }
-      },
-      {
-        label: "Project Management",
-        icon: Briefcase,
-        active: location.pathname === "/project-management",
-        hidden: !(currentUser?.isProjectManager || currentUser?.role === "Project Manager" || currentUser?.role === "admin" || currentUser?.name === "Mohamed Asfaque A" || can('read', 'ProjectManagement')),
-        badge: location.pathname === "/project-management" ? null : (showProjectsBadge ? activeProjects.length : null),
-        module: "projects",
-        onClick: () => { navigate("/project-management"); setIsMobileOpen(false); }
-      },
-      {
-        label: "Project Calendar",
-        icon: Calendar,
-        active: location.pathname === "/project-calendar",
-        hidden: !(currentUser?.isProjectManager || currentUser?.role === "Project Manager" || currentUser?.role === "admin" || currentUser?.name === "Mohamed Asfaque A" || can('read', 'ProjectManagement')),
-        module: "projects",
-        onClick: () => { navigate("/project-calendar"); setIsMobileOpen(false); }
       },
       {
         label: "Task Management",
@@ -1051,6 +1154,7 @@ export default function DashboardLayout({ children }) {
   const filteredMenuItems = menuItems.filter(item => {
     if (isSuperAdmin) return true;
     if (!item.module) return true;
+    if (item.module === "payroll" || item.module === "attendance") return true;
     if (!companyModules || companyModules.length === 0) return true;
     return companyModules.includes(item.module);
   });
@@ -1071,31 +1175,31 @@ export default function DashboardLayout({ children }) {
       return companyModules.includes("team-hub");
     }
     if (path === "/history") {
-      return companyModules.includes("attendance");
+      return true;
     }
     if (path === "/dashboard") {
       if (tab === "leaves" || !tab) {
-        return companyModules.includes("attendance");
+        return true;
       }
       if (tab === "assets") {
         return companyModules.includes("assets");
       }
       if (tab === "payslips") {
-        return companyModules.includes("payroll");
+        return true;
       }
     }
     if (path === "/admin") {
+      if (tab === "payroll") {
+        return true;
+      }
       if (tab === "live" || tab === "analytics" || tab === "rules" || tab === "logs") {
-        return companyModules.includes("attendance");
+        return true;
       }
       if (tab === "chat") {
         return companyModules.includes("team-hub");
       }
       if (tab === "assets") {
         return companyModules.includes("assets");
-      }
-      if (tab === "payroll") {
-        return companyModules.includes("payroll");
       }
       if (tab === "external-links") {
         return companyModules.includes("projects");
@@ -1485,9 +1589,16 @@ export default function DashboardLayout({ children }) {
                   {/* Backdrop - clicks outside to close */}
                   <div className="fixed inset-0 z-[199]" onClick={() => setShowNotifications(false)} />
                   {/* Dropdown panel - fixed so it's never clipped by parent overflow/z-index */}
-                  <div className="fixed top-[65px] sm:top-[75px] right-3 sm:right-4 lg:right-8 w-[calc(100vw-1.5rem)] max-w-[340px] bg-bg-card border border-border-card rounded-[16px] shadow-2xl p-4 z-[200] text-left animate-scale-up">
-                    <div className="flex justify-between items-center mb-3 pb-2 border-b border-border-card">
-                      <span className="font-extrabold text-xs text-text-main uppercase tracking-wider"><Bell size={14} className='inline-block mr-1' /> Notifications</span>
+                  <div className="fixed top-[65px] sm:top-[75px] right-3 sm:right-4 lg:right-8 w-[calc(100vw-1.5rem)] max-w-[400px] bg-bg-card border border-border-card rounded-[16px] shadow-2xl p-4 z-[200] text-left animate-scale-up">
+                    <div className="flex justify-between items-center mb-2.5 pb-2 border-b border-border-card">
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-extrabold text-xs text-text-main uppercase tracking-wider flex items-center gap-1">
+                          <Bell size={14} className='text-brand-primary' /> Notifications
+                        </span>
+                        <span className="text-[10px] font-bold text-text-mut bg-bg-base/60 px-1.5 py-0.5 rounded-full">
+                          {combinedNotifs.length}
+                        </span>
+                      </div>
                       <div className="flex items-center gap-2">
                         {totalUnreadCount > 0 && (
                           <>
@@ -1508,43 +1619,82 @@ export default function DashboardLayout({ children }) {
                       </div>
                     </div>
 
-                    {combinedNotifs.length === 0 ? (
+                    {/* Filter Pills */}
+                    <div className="flex items-center gap-1 mb-2.5 pb-1 overflow-x-auto scrollbar-none text-[10px] font-bold">
+                      {[
+                        { id: "all", label: "All", count: combinedNotifs.length },
+                        { id: "unread", label: "Unread", count: totalUnreadCount },
+                        { id: "tasks", label: "Tasks", count: combinedNotifs.filter(isTaskNotif).length },
+                        { id: "attendance", label: "Attendance", count: combinedNotifs.filter(isAttendanceNotif).length },
+                        { id: "leaves", label: "Leaves", count: combinedNotifs.filter(isLeaveOrRequestNotif).length }
+                      ].map(tab => (
+                        <button
+                          key={tab.id}
+                          onClick={() => setNotifFilter(tab.id)}
+                          className={`px-2 py-0.5 rounded-full transition-all whitespace-nowrap cursor-pointer flex items-center gap-1 ${
+                            notifFilter === tab.id
+                              ? "bg-brand-primary text-white shadow-xs"
+                              : "bg-bg-base/50 text-text-sec hover:bg-bg-base hover:text-text-main"
+                          }`}
+                        >
+                          <span>{tab.label}</span>
+                          <span className={`text-[9px] px-1 rounded-full ${notifFilter === tab.id ? "bg-white/20 text-white" : "bg-bg-card text-text-mut"}`}>
+                            {tab.count}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+
+                    {filteredNotifs.length === 0 ? (
                       <div className="py-8 text-center">
                         <div className="text-3xl mb-2"><Mailbox size={32} className='mx-auto text-brand-primary' /></div>
-                        <p className="text-xs text-text-mut font-semibold">No notifications yet.</p>
+                        <p className="text-xs text-text-mut font-semibold">No notifications found.</p>
                       </div>
                     ) : (
-                      <div className="max-h-64 overflow-y-auto space-y-2.5 pr-1 overscroll-contain">
-                        {combinedNotifs.slice(0, 15).map((item) => {
+                      <div className="max-h-[360px] sm:max-h-[420px] overflow-y-auto space-y-2.5 pr-1 overscroll-contain">
+                        {filteredNotifs.map((item) => {
                           if (item.isSystemNotif) {
                             return (
                               <div 
                                 key={item.id} 
                                 onClick={() => handleSystemNotifClick(item)}
-                                className={`p-2.5 rounded-[12px] border text-xs flex flex-col gap-1 transition-all cursor-pointer ${
+                                className={`p-2.5 rounded-[12px] border text-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:border-brand-primary/40 ${
                                   !item.read 
-                                    ? "bg-brand-primary/10 border-brand-primary/20 shadow-sm" 
+                                    ? "bg-brand-primary/10 border-brand-primary/25 shadow-xs" 
                                     : "bg-bg-base/30 border-border-card"
                                 }`}
                               >
-                                <div className="flex justify-between items-center">
-                                  <span className="font-extrabold text-text-main truncate max-w-[150px]">{item.title}</span>
-                                  {!item.read && (
-                                    <div className="flex items-center gap-2">
-                                      <span className="bg-brand-primary text-white text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-wider animate-pulse">NEW</span>
-                                      <button 
-                                        onClick={(e) => { e.stopPropagation(); markNotificationRead(item.id); }}
-                                        className="p-1 text-text-mut hover:text-brand-primary hover:bg-brand-primary/10 rounded transition-colors cursor-pointer"
-                                        title="Mark as read"
-                                      >
-                                        <Check size={12} />
-                                      </button>
-                                    </div>
-                                  )}
+                                <div className="flex justify-between items-start gap-1">
+                                  <span className="font-extrabold text-text-main leading-tight line-clamp-1">{item.title}</span>
+                                  <div className="flex items-center gap-1 flex-shrink-0">
+                                    {!item.read && (
+                                      <>
+                                        <span className="bg-brand-primary text-white text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-wider animate-pulse">NEW</span>
+                                        <button 
+                                          onClick={(e) => { 
+                                            e.stopPropagation(); 
+                                            setSystemNotifications(prev => prev.map(n => n.id === item.id ? { ...n, read: true } : n));
+                                            markNotificationRead(item.id); 
+                                          }}
+                                          className="p-1 text-text-mut hover:text-brand-primary hover:bg-brand-primary/10 rounded transition-colors cursor-pointer"
+                                          title="Mark as read"
+                                        >
+                                          <Check size={12} />
+                                        </button>
+                                      </>
+                                    )}
+                                    <button
+                                      onClick={(e) => handleDeleteSystemNotif(e, item.id)}
+                                      className="p-1 text-text-mut hover:text-red-500 hover:bg-red-500/10 rounded transition-colors cursor-pointer ml-0.5"
+                                      title="Delete Notification"
+                                    >
+                                      <Trash2 size={12} />
+                                    </button>
+                                  </div>
                                 </div>
-                                <p className="text-[10px] text-text-sec">{item.message}</p>
-                                <span className="text-[8px] text-text-mut self-end mt-0.5 font-semibold">
-                                  {new Date(item.timestamp).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                <p className="text-[11px] text-text-sec leading-relaxed">{item.message}</p>
+                                <span className="text-[9px] text-text-mut self-end mt-0.5 font-bold tracking-tight">
+                                  {formatNotifDateTime(item)}
                                 </span>
                               </div>
                             );
@@ -1575,14 +1725,14 @@ export default function DashboardLayout({ children }) {
                                   else navigate("/history");
                                   setShowNotifications(false);
                                 }}
-                                className={`p-2.5 rounded-[12px] border text-xs flex flex-col gap-1 transition-all cursor-pointer hover:bg-bg-base/40 ${
+                                className={`p-2.5 rounded-[12px] border text-xs flex flex-col gap-1.5 transition-all cursor-pointer hover:bg-bg-base/40 hover:border-brand-primary/40 ${
                                   isNewUpdate 
-                                    ? "bg-brand-primary/10 border-brand-primary/20 shadow-sm" 
+                                    ? "bg-brand-primary/10 border-brand-primary/25 shadow-xs" 
                                     : "bg-bg-base/30 border-border-card"
                                 }`}
                               >
-                                <div className="flex justify-between items-center">
-                                  <span className="font-extrabold text-text-main truncate max-w-[150px]">{req.type}</span>
+                                <div className="flex justify-between items-center gap-1">
+                                  <span className="font-extrabold text-text-main leading-tight line-clamp-1">{req.type}</span>
                                   <div className="flex items-center gap-1 flex-shrink-0">
                                     {isNewUpdate && (
                                       <span className="bg-brand-primary text-white text-[8px] font-black px-1.5 py-0.5 rounded uppercase tracking-wider animate-pulse">NEW</span>
@@ -1599,7 +1749,7 @@ export default function DashboardLayout({ children }) {
                                     </button>
                                   </div>
                                 </div>
-                                <p className="text-[10px] text-text-sec">
+                                <p className="text-[11px] text-text-sec leading-relaxed">
                                   {currentUser?.role === "admin" 
                                     ? `${req.userName} requested ${req.type} (${req.duration}).`
                                     : `Your ${req.type} request for ${req.duration} was ${req.status}.`}
@@ -1609,8 +1759,8 @@ export default function DashboardLayout({ children }) {
                                     Comment: "{req.managerComment}"
                                   </p>
                                 )}
-                                <span className="text-[8px] text-text-mut self-end mt-0.5 font-semibold">
-                                  {new Date(req.updatedAt || req.createdAt).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                                <span className="text-[9px] text-text-mut self-end mt-0.5 font-bold tracking-tight">
+                                  {formatNotifDateTime(req)}
                                 </span>
                               </div>
                             );

@@ -10,21 +10,45 @@ dotenv.config();
 
 const { Pool } = pg;
 
-const DEFAULT_DB_URL = "postgresql://postgres:REDACTED@HOST:PORT/DATABASE";
-const activeDbUrl = process.env.DATABASE_URL || DEFAULT_DB_URL;
+// Force PostgreSQL DATE type (OID 1082) to parse as plain string 'YYYY-MM-DD'
+// to eliminate timezone shift issues when dates are queried
+pg.types.setTypeParser(1082, (val) => val);
+
+const activeDbUrl = process.env.DATABASE_URL;
+if (!activeDbUrl) {
+  console.warn("⚠️ DATABASE_URL is not set. PostgreSQL connections will fail until DATABASE_URL is configured.");
+}
 
 const pool = new Pool({
   connectionString: activeDbUrl,
-  ssl: { rejectUnauthorized: false }
+  ssl: { rejectUnauthorized: false },
+  max: 15,
+  idleTimeoutMillis: 20000,
+  connectionTimeoutMillis: 8000,
+  statement_timeout: 15000,
+  query_timeout: 15000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 10000
 });
 
-pool.on("connect", () => {
-  console.log("🐘 PostgreSQL client connected successfully.");
+pool.on("connect", (client) => {
+  // connection established
 });
 
-pool.on("error", (err) => {
-  console.error("❌ Unexpected error on idle PostgreSQL client:", err);
+pool.on("error", (err, client) => {
+  console.warn("⚠️ PostgreSQL client warning/drop:", err.message);
 });
 
-export const query = (text, params) => pool.query(text, params);
+export const query = async (text, params) => {
+  try {
+    return await pool.query(text, params);
+  } catch (err) {
+    // If connection was dropped or timed out, retry once
+    if (err.message && (err.message.includes("timeout") || err.message.includes("Connection terminated") || err.message.includes("closed"))) {
+      console.warn("⚠️ Retrying query after connection reset:", text.slice(0, 50));
+      return await pool.query(text, params);
+    }
+    throw err;
+  }
+};
 export default pool;

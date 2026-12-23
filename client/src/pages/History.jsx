@@ -3,9 +3,9 @@ import { createPortal } from "react-dom";
 import { useSearchParams } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { 
-  subscribeToUserLogs, 
-  requestRegularization, 
+import {
+  subscribeToUserLogs,
+  requestRegularization,
   subscribeToRegularizationRequests,
   subscribeToLeaveRequests
 } from "../firebase";
@@ -14,17 +14,18 @@ import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import * as XLSX from "xlsx";
 import logoImg from '../assets/zuna-logo.png';
-import { addStandardPDFHeader } from "../utils/pdfHeader";
+import { addStandardPDFHeader, addPDFFooter } from "../utils/pdfHeader";
+import { formatDisplayDate } from "../utils/dateUtils";
 export default function History() {
   const { currentUser } = useAuth();
   const { showToast } = useToast();
   const [searchParams] = useSearchParams();
   const searchQuery = searchParams.get("q") || "";
-  
+
   const [logs, setLogs] = useState([]);
   const [filteredLogs, setFilteredLogs] = useState([]);
   const [loading, setLoading] = useState(true);
-  
+
   // Filters
   const [startDate, setStartDate] = useState("");
   const [endDate, setEndDate] = useState("");
@@ -46,25 +47,32 @@ export default function History() {
   const [regsPage, setRegsPage] = useState(1);
 
   useEffect(() => {
-    const unsubscribe = subscribeToUserLogs(currentUser.uid, (data) => {
-      setLogs(data);
+    const userId = currentUser?.uid || currentUser?.id;
+    if (!userId) {
+      setLoading(false);
+      return;
+    }
+
+    const unsubscribe = subscribeToUserLogs(userId, (data) => {
+      setLogs(Array.isArray(data) ? data : []);
       setLoading(false);
     });
 
-    const unsubscribeReg = subscribeToRegularizationRequests(currentUser.companyId, (data) => {
-      setMyRegularizations((data || []).filter(r => (r.userId || r.user_id) === currentUser.uid));
+    const companyId = currentUser?.companyId || currentUser?.company_id || "";
+    const unsubscribeReg = subscribeToRegularizationRequests(companyId, (data) => {
+      setMyRegularizations((data || []).filter(r => (r.userId || r.user_id) === userId));
     });
 
-    const unsubscribeLeaves = subscribeToLeaveRequests(currentUser.companyId, (data) => {
-      setMyLeaves((data || []).filter(r => (r.userId || r.user_id) === currentUser.uid));
+    const unsubscribeLeaves = subscribeToLeaveRequests(companyId, (data) => {
+      setMyLeaves((data || []).filter(r => (r.userId || r.user_id) === userId));
     });
 
     return () => {
-      unsubscribe();
-      unsubscribeReg();
-      unsubscribeLeaves();
+      if (typeof unsubscribe === "function") unsubscribe();
+      if (typeof unsubscribeReg === "function") unsubscribeReg();
+      if (typeof unsubscribeLeaves === "function") unsubscribeLeaves();
     };
-  }, [currentUser.uid]);
+  }, [currentUser?.uid, currentUser?.id, currentUser?.companyId]);
 
   // Reactive filtering
   useEffect(() => {
@@ -76,8 +84,8 @@ export default function History() {
       result = result.filter(log => log.date <= endDate);
     }
     if (searchQuery) {
-      result = result.filter(log => 
-        log.date.includes(searchQuery) || 
+      result = result.filter(log =>
+        log.date.includes(searchQuery) ||
         (log.status || "").toLowerCase().includes(searchQuery.toLowerCase())
       );
     }
@@ -139,23 +147,92 @@ export default function History() {
     }
   };
 
+  // Helper: compute working minutes with robust fallback across formats
+  const getLogWorkingMinutes = (log) => {
+    if (!log) return 0;
+    let mins = 0;
+    if (typeof log.totalWorkingMinutes === "number" && log.totalWorkingMinutes > 0) {
+      mins = log.totalWorkingMinutes;
+    } else if (typeof log.durationMinutes === "number" && log.durationMinutes > 0) {
+      mins = log.durationMinutes;
+    } else if (typeof log.duration_minutes === "number" && log.duration_minutes > 0) {
+      mins = log.duration_minutes;
+    } else if (log.totalHours && !isNaN(parseFloat(log.totalHours)) && parseFloat(log.totalHours) > 0) {
+      mins = Math.round(parseFloat(log.totalHours) * 60);
+    } else {
+      const inTime = log.checkInTime || log.check_in;
+      const outTime = log.checkOutTime || log.check_out;
+      if (inTime && outTime) {
+        const inDate = new Date(inTime);
+        const outDate = new Date(outTime);
+        if (!isNaN(inDate.getTime()) && !isNaN(outDate.getTime())) {
+          let diff = Math.max(0, Math.floor((outDate - inDate) / 60000));
+          if (diff >= 1440) {
+            const inMinsOfDay = inDate.getHours() * 60 + inDate.getMinutes();
+            const outMinsOfDay = outDate.getHours() * 60 + outDate.getMinutes();
+            diff = outMinsOfDay >= inMinsOfDay ? (outMinsOfDay - inMinsOfDay) : (1440 - inMinsOfDay + outMinsOfDay);
+          }
+          mins = diff;
+        }
+      }
+    }
+
+    // Safety guard: if stored minutes exceeds 24 hours (e.g. check-out recorded on next day),
+    // normalize based on shift time-of-day
+    if (mins >= 1440) {
+      const inTime = log.checkInTime || log.check_in;
+      const outTime = log.checkOutTime || log.check_out;
+      if (inTime && outTime) {
+        const inDate = new Date(inTime);
+        const outDate = new Date(outTime);
+        if (!isNaN(inDate.getTime()) && !isNaN(outDate.getTime())) {
+          const inMinsOfDay = inDate.getHours() * 60 + inDate.getMinutes();
+          const outMinsOfDay = outDate.getHours() * 60 + outDate.getMinutes();
+          mins = outMinsOfDay >= inMinsOfDay ? (outMinsOfDay - inMinsOfDay) : (1440 - inMinsOfDay + outMinsOfDay);
+        }
+      }
+    }
+
+    return Math.min(1440, Math.max(0, mins));
+  };
+
+  const parseBreaksList = (log) => {
+    if (!log || !log.breaks) return [];
+    if (Array.isArray(log.breaks)) return log.breaks;
+    if (typeof log.breaks === "string") {
+      try {
+        const p = JSON.parse(log.breaks);
+        return Array.isArray(p) ? p : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+
   // Compute summary stats
   const totalDays = filteredLogs.length;
-  const totalHours = filteredLogs.reduce((acc, log) => acc + (log.totalWorkingMinutes || 0), 0) / 60;
+  const totalHours = filteredLogs.reduce((acc, log) => acc + getLogWorkingMinutes(log), 0) / 60;
   const avgHours = totalDays > 0 ? totalHours / totalDays : 0;
   const shortBreaks = filteredLogs.reduce((acc, log) => {
-    const count = log.breaks?.filter(b => b.type === "short").length || 0;
+    const bList = parseBreaksList(log);
+    const count = bList.filter(b => b.type === "short" || b.breakType === "short").length;
     return acc + count;
   }, 0);
   const longBreaks = filteredLogs.reduce((acc, log) => {
-    const count = log.breaks?.filter(b => b.type === "long").length || 0;
+    const bList = parseBreaksList(log);
+    const count = bList.filter(b => b.type === "long" || b.breakType === "long").length;
     return acc + count;
   }, 0);
 
   // Hourly stats for last 7 logged days
   const chartData = [...filteredLogs].reverse().slice(-7).map(log => {
-    const hrs = parseFloat(((log.totalWorkingMinutes || 0) / 60).toFixed(1));
-    const formattedDate = new Date(log.date).toLocaleDateString([], { month: "short", day: "numeric" });
+    const mins = getLogWorkingMinutes(log);
+    const hrs = parseFloat((mins / 60).toFixed(1));
+    const safeDateStr = log.date ? String(log.date).replace(/-/g, "/") : "";
+    const formattedDate = safeDateStr && !isNaN(new Date(safeDateStr).getTime())
+      ? new Date(safeDateStr).toLocaleDateString([], { month: "short", day: "numeric" })
+      : (log.date || "—");
     return { dateLabel: formattedDate, hours: hrs };
   });
 
@@ -166,17 +243,26 @@ export default function History() {
 
     const doc = new jsPDF();
     const titleText = "EMPLOYEE ATTENDANCE REPORT";
-    const subtitleText = `Employee: ${currentUser.name} | Total Records: ${filteredLogs.length}`;
+    const subtitleText = `Employee: ${currentUser?.name || "Employee"} | Total Records: ${filteredLogs.length}`;
     const startY = await addStandardPDFHeader(doc, titleText, subtitleText);
 
     const tableData = filteredLogs.map((log) => {
-      const workingHours = log.totalWorkingMinutes ? (log.totalWorkingMinutes / 60).toFixed(1) + " hrs" : "—";
+      const mins = getLogWorkingMinutes(log);
+      const workingHours = mins > 0 ? (mins / 60).toFixed(1) + " hrs" : "—";
+      const checkInRaw = log.checkInTime || log.check_in;
+      const checkOutRaw = log.checkOutTime || log.check_out;
+      const inText = checkInRaw && !isNaN(new Date(checkInRaw).getTime())
+        ? new Date(checkInRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : (log.checkIn || "—");
+      const outText = checkOutRaw && !isNaN(new Date(checkOutRaw).getTime())
+        ? new Date(checkOutRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : (log.checkOut || "—");
       return [
-        log.date,
-        log.checkInTime || "—",
-        log.checkOutTime || "—",
+        log.date || "—",
+        inText,
+        outText,
         workingHours,
-        log.status || "Present"
+        log.status ? (log.status.charAt(0).toUpperCase() + log.status.slice(1).replace("-", " ")) : "Present"
       ];
     });
 
@@ -186,11 +272,11 @@ export default function History() {
       startY: startY + 2,
       styles: { fontSize: 8.5, font: "helvetica", cellPadding: 4, lineColor: [226, 232, 240], lineWidth: 0.1 },
       headStyles: { fillColor: [79, 70, 229], textColor: [255, 255, 255], fontStyle: "bold", halign: 'center', fontSize: 9 },
-      columnStyles: { 
-        0: { halign: 'left', cellWidth: 35 }, 
-        1: { halign: 'center', cellWidth: 35 }, 
-        2: { halign: 'center', cellWidth: 35 }, 
-        3: { halign: 'center', cellWidth: 40 }, 
+      columnStyles: {
+        0: { halign: 'left', cellWidth: 35 },
+        1: { halign: 'center', cellWidth: 35 },
+        2: { halign: 'center', cellWidth: 35 },
+        3: { halign: 'center', cellWidth: 40 },
         4: { halign: 'center', cellWidth: 35 }
       },
       theme: 'grid',
@@ -198,11 +284,11 @@ export default function History() {
       didParseCell: (data) => {
         if (data.row.index >= 0 && data.column.index === 4) {
           const val = data.cell.text[0];
-          if (val === "Present") {
+          if (val === "Present" || val === "Working" || val === "Shift Ended") {
             data.cell.styles.fillColor = [220, 252, 231];
             data.cell.styles.textColor = [21, 128, 61];
             data.cell.styles.fontStyle = "bold";
-          } else if (val === "Late") {
+          } else if (val === "Late" || val === "Half Day" || val === "On Break") {
             data.cell.styles.fillColor = [254, 243, 199];
             data.cell.styles.textColor = [146, 64, 14];
             data.cell.styles.fontStyle = "bold";
@@ -214,27 +300,38 @@ export default function History() {
         }
       }
     });
-    
+
     addPDFFooter(doc);
-    doc.save(`Attendance_Report_${currentUser.name.replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}.pdf`);
+    doc.save(`Attendance_Report_${(currentUser?.name || "Employee").replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}.pdf`);
     showToast("Attendance report PDF exported successfully.", "success");
   };
 
   const handleDownloadExcel = () => {
     if (filteredLogs.length === 0) return showToast("No logs available to download.", "warning");
-    
-    const excelData = filteredLogs.map((log) => ({
-      "Date": log.date,
-      "Check In": log.checkInTime || "-",
-      "Check Out": log.checkOutTime || "-",
-      "Working Hours": log.totalWorkingMinutes ? (log.totalWorkingMinutes / 60).toFixed(1) + " hrs" : "-",
-      "Status": log.status || "Present",
-    }));
+
+    const excelData = filteredLogs.map((log) => {
+      const mins = getLogWorkingMinutes(log);
+      const checkInRaw = log.checkInTime || log.check_in;
+      const checkOutRaw = log.checkOutTime || log.check_out;
+      const inText = checkInRaw && !isNaN(new Date(checkInRaw).getTime())
+        ? new Date(checkInRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : (log.checkIn || "-");
+      const outText = checkOutRaw && !isNaN(new Date(checkOutRaw).getTime())
+        ? new Date(checkOutRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : (log.checkOut || "-");
+      return {
+        "Date": log.date || "-",
+        "Check In": inText,
+        "Check Out": outText,
+        "Working Hours": mins > 0 ? (mins / 60).toFixed(1) + " hrs" : "-",
+        "Status": log.status ? (log.status.charAt(0).toUpperCase() + log.status.slice(1).replace("-", " ")) : "Present",
+      };
+    });
 
     const worksheet = XLSX.utils.json_to_sheet(excelData);
     const workbook = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(workbook, worksheet, "Attendance Report");
-    XLSX.writeFile(workbook, `Attendance_Report_${currentUser.name.replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.writeFile(workbook, `Attendance_Report_${(currentUser?.name || "Employee").replace(/\s+/g, '_')}_${new Date().toISOString().split('T')[0]}.xlsx`);
     showToast("Excel spreadsheet generated successfully.", "success");
   };
 
@@ -352,27 +449,31 @@ export default function History() {
       {chartData.length > 0 && (
         <div className="bg-bg-card border border-border-card rounded-[24px] p-6 shadow-sm">
           <h3 className="font-extrabold text-base text-text-main mb-1.5 flex items-center gap-2">
-            <BarChart2 size={18} className="text-brand-primary" /> 
+            <BarChart2 size={18} className="text-brand-primary" />
             <span>Daily Working Hours Chart (Last 7 Shifts)</span>
           </h3>
           <p className="text-[10px] text-text-mut font-semibold mb-6">Visual tracking of completed shift hours per logged day</p>
-          
-          <div className="flex items-end justify-around h-[180px] border-b border-border-card pb-2 pt-6 px-4">
+
+          <div className="flex items-end justify-around h-[190px] border-b border-border-card pb-2 pt-6 px-4">
             {chartData.map((c, idx) => {
-              const barHeight = Math.max(10, Math.round((c.hours / maxChartHours) * 100));
+              const barHeight = c.hours > 0 ? Math.max(14, Math.round((c.hours / maxChartHours) * 100)) : 6;
               return (
-                <div key={idx} className="flex flex-col items-center justify-end gap-2 group w-12 h-full">
+                <div key={idx} className="flex flex-col items-center justify-end gap-1.5 group w-14 h-full">
                   <div className="opacity-0 group-hover:opacity-100 absolute transform -translate-y-12 z-10 bg-slate-900 text-white text-[9px] font-extrabold px-1.5 py-0.5 rounded shadow pointer-events-none transition-opacity duration-150">
                     {c.hours} hours
                   </div>
-                  
-                  <div 
-                    className="w-5 rounded-t-sm bg-brand-primary hover:bg-brand-hover transition-all duration-300 relative overflow-hidden"
+
+                  <span className="text-[10px] font-bold text-brand-primary tracking-tight">
+                    {c.hours > 0 ? `${c.hours}h` : "0h"}
+                  </span>
+
+                  <div
+                    className="w-6 rounded-t-[6px] bg-brand-primary hover:bg-brand-hover transition-all duration-300 relative overflow-hidden"
                     style={{ height: `${barHeight}%` }}
                   >
-                    <div className="absolute inset-x-0 top-0 h-0.5 bg-white/10" />
+                    <div className="absolute inset-x-0 top-0 h-1 bg-white/20" />
                   </div>
-                  
+
                   <span className="text-[10px] font-bold text-text-sec tracking-tight text-center">{c.dateLabel}</span>
                 </div>
               );
@@ -385,31 +486,28 @@ export default function History() {
       <div className="flex border-b border-border-card mb-6">
         <button
           onClick={() => setActiveHistoryTab("logs")}
-          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${
-            activeHistoryTab === "logs"
+          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${activeHistoryTab === "logs"
               ? "border-brand-primary text-brand-primary"
               : "border-transparent text-text-sec hover:text-text-main"
-          }`}
+            }`}
         >
           Attendance Shift Logs ({filteredLogs.length})
         </button>
         <button
           onClick={() => setActiveHistoryTab("leaves")}
-          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${
-            activeHistoryTab === "leaves"
+          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${activeHistoryTab === "leaves"
               ? "border-brand-primary text-brand-primary"
               : "border-transparent text-text-sec hover:text-text-main"
-          }`}
+            }`}
         >
           Leave History ({myLeaves.length})
         </button>
         <button
           onClick={() => setActiveHistoryTab("regularization")}
-          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${
-            activeHistoryTab === "regularization"
+          className={`py-3 px-6 text-sm font-bold border-b-2 transition-all cursor-pointer ${activeHistoryTab === "regularization"
               ? "border-brand-primary text-brand-primary"
               : "border-transparent text-text-sec hover:text-text-main"
-          }`}
+            }`}
         >
           Regularization Requests ({myRegularizations.length})
         </button>
@@ -460,14 +558,14 @@ export default function History() {
                     </div>
 
                     <div className="flex gap-2">
-                      <button 
-                        onClick={handleFilter} 
+                      <button
+                        onClick={handleFilter}
                         className="py-2.5 px-6 bg-brand-primary hover:bg-brand-hover text-white text-xs font-bold rounded-[12px] flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
                       >
                         <Search size={14} /> Filter
                       </button>
-                      <button 
-                        onClick={handleReset} 
+                      <button
+                        onClick={handleReset}
                         className="py-2.5 px-5 border border-border-card rounded-[12px] hover:bg-bg-base text-xs font-bold text-text-sec transition-colors cursor-pointer"
                       >
                         Reset
@@ -479,7 +577,7 @@ export default function History() {
                 {/* Records table */}
                 <div className="bg-bg-card border border-border-card rounded-[24px] p-6 shadow-sm">
                   <h3 className="font-extrabold text-base text-text-main tracking-tight mb-5">Log History</h3>
-                  
+
                   {filteredLogs.length === 0 ? (
                     <div className="text-center py-16 text-text-mut text-sm">No historical attendance records found.</div>
                   ) : (
@@ -497,23 +595,31 @@ export default function History() {
                         </thead>
                         <tbody className="divide-y divide-border-card text-xs text-text-main font-semibold">
                           {paginatedLogs.map((log) => {
-                            const checkInTime = new Date(log.checkInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-                            const checkOutTime = log.checkOutTime 
-                              ? new Date(log.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-                              : "—";
-                            
-                            const shorts = log.breaks?.filter(b => b.type === "short").length || 0;
-                            const longs = log.breaks?.filter(b => b.type === "long").length || 0;
-                            
+                            const checkInRaw = log.checkInTime || log.check_in;
+                            const checkOutRaw = log.checkOutTime || log.check_out;
+
+                            const checkInTime = checkInRaw && !isNaN(new Date(checkInRaw).getTime())
+                              ? new Date(checkInRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                              : (log.checkIn || "—");
+                            const checkOutTime = checkOutRaw && !isNaN(new Date(checkOutRaw).getTime())
+                              ? new Date(checkOutRaw).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+                              : (log.checkOut || "—");
+
+                            const bList = parseBreaksList(log);
+                            const shorts = bList.filter(b => b.type === "short" || b.breakType === "short").length;
+                            const longs = bList.filter(b => b.type === "long" || b.breakType === "long").length;
+                            const bios = bList.filter(b => b.type === "bio" || b.breakType === "bio").length;
+                            const mins = getLogWorkingMinutes(log);
+
                             return (
                               <tr key={log.id} className="hover:bg-bg-base/30">
-                                <td className="py-3.5 pr-4 font-bold text-text-main">{log.date}</td>
+                                <td className="py-3.5 pr-4 font-bold text-text-main">{log.date || "—"}</td>
                                 <td className="py-3.5 px-4 text-text-sec">
                                   <div>{checkInTime}</div>
                                   <div className="text-[10px] text-text-mut mt-0.5">
                                     {log.checkInLocation && (
-                                      <a 
-                                        href={`https://www.google.com/maps?q=${log.checkInLocation.latitude},${log.checkInLocation.longitude}`}
+                                      <a
+                                        href={`https://www.google.com/maps?q=${log.checkInLocation.latitude || log.checkInLocation.lat},${log.checkInLocation.longitude || log.checkInLocation.lng}`}
                                         target="_blank"
                                         rel="noreferrer"
                                         className="text-brand-primary hover:text-brand-hover hover:underline"
@@ -527,8 +633,8 @@ export default function History() {
                                   <div>{checkOutTime}</div>
                                   <div className="text-[10px] text-text-mut mt-0.5">
                                     {log.checkOutLocation && (
-                                      <a 
-                                        href={`https://www.google.com/maps?q=${log.checkOutLocation.latitude},${log.checkOutLocation.longitude}`}
+                                      <a
+                                        href={`https://www.google.com/maps?q=${log.checkOutLocation.latitude || log.checkOutLocation.lat},${log.checkOutLocation.longitude || log.checkOutLocation.lng}`}
                                         target="_blank"
                                         rel="noreferrer"
                                         className="text-brand-primary hover:text-brand-hover hover:underline"
@@ -539,23 +645,47 @@ export default function History() {
                                   </div>
                                 </td>
                                 <td className="py-3.5 px-4">
-                                  {shorts > 0 || longs > 0 ? (
+                                  {shorts > 0 || longs > 0 || bios > 0 ? (
                                     <div className="flex gap-1 flex-wrap">
-                                      {shorts > 0 && <span className="bg-amber-500/10 text-amber-500 px-1.5 py-0.5 rounded text-[10px] font-bold">{shorts} Break 1</span>}
-                                      {longs > 0 && <span className="bg-amber-500/10 text-amber-500 px-1.5 py-0.5 rounded text-[10px] font-bold">{longs} Break 2</span>}
+                                      {shorts > 0 && <span className="bg-amber-500/10 text-amber-500 px-1.5 py-0.5 rounded text-[10px] font-bold">{shorts} Short</span>}
+                                      {longs > 0 && <span className="bg-amber-500/10 text-amber-500 px-1.5 py-0.5 rounded text-[10px] font-bold">{longs} Lunch</span>}
+                                      {bios > 0 && <span className="bg-purple-500/10 text-purple-500 px-1.5 py-0.5 rounded text-[10px] font-bold">{bios} Bio</span>}
                                     </div>
                                   ) : (
                                     <span className="text-text-mut text-[10px]">No breaks</span>
                                   )}
                                 </td>
                                 <td className="py-3.5 px-4">
-                                  <div className="font-bold text-brand-primary">{(log.totalWorkingMinutes / 60).toFixed(2)} hrs</div>
-                                  <span className="text-[10px] text-text-mut">{log.totalWorkingMinutes} mins</span>
+                                  <div className="font-bold text-brand-primary">{(mins / 60).toFixed(2)} hrs</div>
+                                  <span className="text-[10px] text-text-mut">{mins} mins</span>
                                 </td>
                                 <td className="py-3.5 pl-4 text-right">
-                                  {log.status === "checked-in" && <span className="bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Working</span>}
-                                  {log.status === "on-break" && <span className="bg-amber-500/10 text-amber-500 border border-amber-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">On Break</span>}
-                                  {log.status === "checked-out" && <span className="bg-slate-500/10 text-text-sec border border-border-card text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Shift Ended</span>}
+                                  {(log.status === "checked-in" || log.status === "in-progress" || log.status === "working") && (
+                                    <span className="bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Working</span>
+                                  )}
+                                  {log.status === "on-break" && (
+                                    <span className="bg-amber-500/10 text-amber-500 border border-amber-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">On Break</span>
+                                  )}
+                                  {(log.status === "checked-out" || log.status === "completed") && (
+                                    <span className="bg-slate-500/10 text-text-sec border border-border-card text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Shift Ended</span>
+                                  )}
+                                  {log.status === "present" && (
+                                    <span className="bg-emerald-500/10 text-emerald-500 border border-emerald-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Present</span>
+                                  )}
+                                  {log.status === "half-day" && (
+                                    <span className="bg-purple-500/10 text-purple-500 border border-purple-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Half Day</span>
+                                  )}
+                                  {log.status === "absent" && (
+                                    <span className="bg-red-500/10 text-red-500 border border-red-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Absent</span>
+                                  )}
+                                  {log.status === "late" && (
+                                    <span className="bg-amber-500/10 text-amber-500 border border-amber-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">Late</span>
+                                  )}
+                                  {!["checked-in", "in-progress", "working", "on-break", "checked-out", "completed", "present", "half-day", "absent", "late"].includes(log.status) && (
+                                    <span className="bg-blue-500/10 text-blue-500 border border-blue-500/20 text-[9px] px-2 py-0.5 rounded-full font-bold uppercase">
+                                      {log.status ? log.status.replace("-", " ") : (checkInRaw ? "Present" : "Not Checked In")}
+                                    </span>
+                                  )}
                                 </td>
                               </tr>
                             );
@@ -589,11 +719,10 @@ export default function History() {
                             <button
                               key={p}
                               onClick={() => setLogsPage(p)}
-                              className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${
-                                logsPage === p
+                              className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${logsPage === p
                                   ? "bg-brand-primary border-brand-primary text-white"
                                   : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
-                              }`}
+                                }`}
                             >
                               {p}
                             </button>
@@ -640,8 +769,8 @@ export default function History() {
                             statusColor = "bg-red-500/10 text-red-500 border border-red-500/20";
                           }
 
-                          const startF = req.startDate ? new Date(req.startDate).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
-                          const endF = req.endDate ? new Date(req.endDate).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+                          const startF = req.startDate ? formatDisplayDate(req.startDate) : "";
+                          const endF = req.endDate ? formatDisplayDate(req.endDate) : "";
 
                           return (
                             <tr key={req.id} className="hover:bg-bg-base/30">
@@ -689,11 +818,10 @@ export default function History() {
                           <button
                             key={p}
                             onClick={() => setLeavesPage(p)}
-                            className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${
-                              leavesPage === p
+                            className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${leavesPage === p
                                 ? "bg-brand-primary border-brand-primary text-white"
                                 : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
-                            }`}
+                              }`}
                           >
                             {p}
                           </button>
@@ -781,11 +909,10 @@ export default function History() {
                           <button
                             key={p}
                             onClick={() => setRegsPage(p)}
-                            className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${
-                              regsPage === p
+                            className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${regsPage === p
                                 ? "bg-brand-primary border-brand-primary text-white"
                                 : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
-                            }`}
+                              }`}
                           >
                             {p}
                           </button>
@@ -822,7 +949,7 @@ export default function History() {
             <form onSubmit={handleRegSubmit} className="space-y-4">
               <div className="flex flex-col gap-1">
                 <label className="text-xs font-bold text-text-sec">Forgot Date</label>
-                <input 
+                <input
                   type="date"
                   className="w-full px-3.5 py-2.5 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all"
                   value={regDate}
@@ -834,7 +961,7 @@ export default function History() {
               <div className="grid grid-cols-2 gap-4">
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-bold text-text-sec">Check-In Time</label>
-                  <input 
+                  <input
                     type="time"
                     className="w-full px-3 py-2 border border-border-card rounded-[8px] bg-bg-card text-text-main text-xs outline-none focus:border-brand-primary transition-all"
                     value={regCheckIn}
@@ -845,7 +972,7 @@ export default function History() {
 
                 <div className="flex flex-col gap-1">
                   <label className="text-xs font-bold text-text-sec">Check-Out Time</label>
-                  <input 
+                  <input
                     type="time"
                     className="w-full px-3 py-2 border border-border-card rounded-[8px] bg-bg-card text-text-main text-xs outline-none focus:border-brand-primary transition-all"
                     value={regCheckOut}
@@ -857,7 +984,7 @@ export default function History() {
 
               <div className="flex flex-col gap-1">
                 <label className="text-xs font-bold text-text-sec">Reason / Explanation</label>
-                <textarea 
+                <textarea
                   placeholder="Explain why you missed your check-in/out..."
                   className="w-full h-24 p-3 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all resize-none"
                   value={regReason}
@@ -867,7 +994,7 @@ export default function History() {
               </div>
 
               <div className="flex justify-end gap-3 border-t border-border-card pt-4">
-                <button 
+                <button
                   type="button"
                   onClick={() => setShowRegModal(false)}
                   className="py-2 px-4 border border-border-card rounded-[12px] bg-bg-card hover:bg-bg-base text-text-sec text-xs font-bold cursor-pointer"
@@ -875,7 +1002,7 @@ export default function History() {
                 >
                   Cancel
                 </button>
-                <button 
+                <button
                   type="submit"
                   className="py-2 px-5 bg-brand-primary text-white text-xs font-bold rounded-[12px] hover:bg-brand-hover transition-colors cursor-pointer"
                   disabled={regLoading}

@@ -1,0 +1,575 @@
+import { query } from "../config/db.js";
+import { sendNotificationOnce } from "./notificationService.js";
+
+/**
+ * Compliance Supervisor Service
+ * -------------------------------------------------------------
+ * Automatically enforces:
+ * 1. 30-Minute Task Progress Report SLA
+ * 2. 30-Minute Overdue Grace Period (Report status = OVERDUE, attendance NOT marked Absent)
+ * 3. Total 60-Minute Deadline -> Auto-marks attendance as Absent (locked & auto checked out)
+ */
+
+export const REPORTING_INTERVAL_MINUTES = 30;
+export const OVERDUE_GRACE_MINUTES = 30;
+export const TOTAL_DEADLINE_MINUTES = 60;
+
+export const getCompanyTimezone = async (companyId) => {
+  if (!companyId) return "Asia/Kolkata";
+  try {
+    const res = await query("SELECT settings FROM companies WHERE id = $1", [companyId]);
+    const settings = res.rows[0]?.settings;
+    if (settings && typeof settings === "object" && settings.timezone) {
+      return settings.timezone;
+    }
+    return "Asia/Kolkata";
+  } catch {
+    return "Asia/Kolkata";
+  }
+};
+
+export const getLocalDateInTz = (timeZone = "Asia/Kolkata") => {
+  try {
+    return new Intl.DateTimeFormat("en-CA", { timeZone }).format(new Date());
+  } catch {
+    return new Date().toISOString().split("T")[0];
+  }
+};
+
+let isCheckingCompliance = false;
+
+export const checkComplianceNow = async (io = null, targetCompanyId = null) => {
+  let attempts = 0;
+  while (isCheckingCompliance && attempts < 30) {
+    await new Promise(r => setTimeout(r, 200));
+    attempts++;
+  }
+  isCheckingCompliance = true;
+  try {
+    const taskPenalties = await runTaskUnseenComplianceCheck(io, targetCompanyId);
+    const { remindersCount, penaltyCount } = await runHourlyReportingComplianceCheck(io, targetCompanyId);
+    return { taskPenalties, remindersCount, penaltyCount };
+  } finally {
+    isCheckingCompliance = false;
+  }
+};
+
+/**
+ * 1. Check for tasks assigned to employees not viewed/acknowledged within SLA
+ * (Attendance absent marking is NOT applied for unviewed tasks; only unsubmitted reports after 60m mark absent)
+ */
+export const runTaskUnseenComplianceCheck = async (io = null, targetCompanyId = null) => {
+  // Absent-marking and account-locking penalties removed for unviewed tasks per user specification.
+  // Absent penalties are ONLY applied when progress reports are not submitted within 60 minutes (30m interval + 30m overdue grace).
+  return 0;
+};
+
+/**
+ * 2. Check for checked-in employees and active task assignees for:
+ *    - 30-minute progress report reporting timer
+ *    - 30-minute overdue grace period (Report status = OVERDUE, attendance NOT marked absent)
+ *    - 60-minute total missed report penalty -> Auto-marks attendance as Absent (locked)
+ */
+export const runHourlyReportingComplianceCheck = async (io = null, targetCompanyId = null) => {
+  try {
+    let penaltyCount = 0;
+    let remindersCount = 0;
+    const penalizedUsers = new Set();
+    const remindedUsers = new Set();
+
+    // 1. Check employees with active assigned tasks
+    let taskSql = `
+      SELECT t.id as task_id, t.title as task_title, t.company_id, t.assigned_to, t.viewed_at, t.assigned_at, t.created_at, t.last_reported_at, t.deadline, t.metadata, t.sla_penalty_applied,
+             u.name as employee_name, u.email as employee_email,
+             c.settings as company_settings
+      FROM tasks t
+      JOIN users u ON t.assigned_to = u.id
+      LEFT JOIN companies c ON t.company_id = c.id
+      WHERE t.status NOT IN ('completed', 'cancelled', 'suspended')
+        AND t.assigned_to IS NOT NULL
+        AND (
+          (t.sla_penalty_applied IS FALSE OR t.sla_penalty_applied IS NULL)
+          OR EXISTS (
+            SELECT 1 FROM attendance a 
+            WHERE a.user_id = t.assigned_to 
+              AND a.date >= (CURRENT_DATE - INTERVAL '1 day')
+              AND a.check_in IS NOT NULL 
+              AND a.check_out IS NULL
+          )
+        )
+    `;
+    const taskParams = [];
+    if (targetCompanyId) {
+      taskParams.push(targetCompanyId);
+      taskSql += ` AND t.company_id = $${taskParams.length}`;
+    }
+
+    const activeTasksRes = await query(taskSql, taskParams);
+
+    for (const task of activeTasksRes.rows) {
+      const tz = await getCompanyTimezone(task.company_id);
+      const today = getLocalDateInTz(tz);
+
+      // Find latest report for this employee & task today (isolated strictly per task)
+      const repRes = await query(
+        `SELECT created_at FROM hourly_reports 
+         WHERE user_id = $1 AND task_id = $2 AND report_date = $3
+         ORDER BY created_at DESC LIMIT 1`,
+        [task.assigned_to, task.task_id, today]
+      );
+
+      // If task deadline is already passed and has expired, reporting is locked on deadline grounds
+      const rawMeta = task.metadata;
+      const meta = (rawMeta && typeof rawMeta === 'object') ? rawMeta : (typeof rawMeta === 'string' ? JSON.parse(rawMeta || '{}') : {});
+      if (meta.deadlineNotified || task.deadline_notified) {
+        continue;
+      }
+      const candidateDeadlines = [
+        task.deadline ? new Date(task.deadline).getTime() : 0,
+        meta.deadlineTimestamp ? new Date(meta.deadlineTimestamp).getTime() : 0
+      ].filter(ts => ts > 0 && !isNaN(ts));
+      const exactDeadline = candidateDeadlines.length > 0 ? new Date(Math.max(...candidateDeadlines)) : null;
+      if (exactDeadline && !isNaN(exactDeadline.getTime())) {
+        if (Date.now() > exactDeadline.getTime()) {
+          // Task deadline has completed; mark metadata so it never notifies again
+          const updatedMeta = { ...meta, deadlineNotified: true, deadlineNotifiedAt: new Date().toISOString() };
+          await query(
+            `UPDATE tasks SET metadata = $1, updated_at = NOW() WHERE id = $2`,
+            [JSON.stringify(updatedMeta), task.task_id]
+          ).catch(() => {});
+
+          // Send exactly one notification and skip hourly report penalties
+          await sendNotificationOnce({
+            userId: task.assigned_to,
+            title: `Task Deadline Completed: ${task.task_title}`,
+            message: `The deadline for task "${task.task_title}" has completed. Action on this task is concluded.`,
+            type: "warning",
+            link: "/task-management",
+            io,
+            activityType: "task_deadline_completed",
+            entityId: task.task_id,
+            taskTitle: task.task_title
+          });
+          continue;
+        }
+      }
+
+      const repTime = repRes.rows.length > 0
+        ? new Date(repRes.rows[0].created_at).getTime()
+        : 0;
+      const lastReportedTime = task.last_reported_at
+        ? new Date(task.last_reported_at).getTime()
+        : 0;
+      const unlockTime = meta.unlockedAt
+        ? new Date(meta.unlockedAt).getTime()
+        : 0;
+      const extendTime = meta.extendedAt
+        ? new Date(meta.extendedAt).getTime()
+        : 0;
+
+      const latestReportMs = Math.max(repTime, lastReportedTime, unlockTime, extendTime);
+
+      const baselineTime = latestReportMs > 0
+        ? latestReportMs
+        : new Date(task.assigned_at || task.created_at).getTime();
+
+      const elapsedMinutes = Math.floor((Date.now() - baselineTime) / (60 * 1000));
+      // Timing configuration:
+      // Reporting interval: 30 minutes.
+      // Overdue grace period: 30 minutes.
+      // Total time before Absent: 60 minutes.
+      const overdueMinutes = elapsedMinutes - REPORTING_INTERVAL_MINUTES;
+
+      // Period 2: Report Overdue (30 <= elapsedMinutes < 60, i.e. 0 <= overdueMinutes < 30)
+      // When report is not submitted within 30 minutes, change report status to OVERDUE.
+      // Send exactly ONE notification per 30-minute cycle to BOTH employee AND admin.
+      // Attendance must NOT be marked Absent at the 30-minute mark!
+      if (overdueMinutes >= 0 && overdueMinutes < OVERDUE_GRACE_MINUTES) {
+        // Change task report status to OVERDUE if not already marked
+        if (!task.overdue) {
+          await query(
+            `UPDATE tasks SET overdue = TRUE, updated_at = NOW() WHERE id = $1`,
+            [task.task_id]
+          ).catch(() => {});
+          task.overdue = true;
+
+          if (io) {
+            io.to(`user_${task.assigned_to}`).emit("task_updated", { id: task.task_id, overdue: true, report_status: "overdue" });
+            io.emit("task_updated", { id: task.task_id, overdue: true, report_status: "overdue" });
+          }
+        }
+
+        const cycleKey = `${task.assigned_to}_${task.task_id}_${Math.floor(baselineTime / 60000)}`;
+        if (!remindedUsers.has(cycleKey)) {
+          remindedUsers.add(cycleKey);
+
+          const notifResult = await sendNotificationOnce({
+            userId: task.assigned_to,
+            title: `Task Progress Report Overdue: ${task.task_title}`,
+            message: `30 minutes elapsed without a progress report on task "${task.task_title}". Report status is now OVERDUE. Submit within the 30-minute overdue grace period (before 60 minutes total) to avoid your attendance being marked Absent.`,
+            type: "warning",
+            link: "/task-management",
+            io,
+            activityType: "report_reminder",
+            entityId: `${task.task_id}_${Math.floor(baselineTime / 60000)}`,
+            taskTitle: task.task_title,
+            sinceTimestamp: baselineTime
+          });
+
+          if (notifResult && !notifResult.duplicate) {
+            remindersCount++;
+          }
+
+          // Notify Company Admins once per 30-minute overdue cycle as well
+          if (task.company_id) {
+            const adminsRes = await query(
+              `SELECT id FROM users WHERE company_id = $1 AND role IN ('admin', 'superadmin')`,
+              [task.company_id]
+            );
+
+            for (const admin of adminsRes.rows) {
+              const adminNotif = await sendNotificationOnce({
+                userId: admin.id,
+                title: `Report Overdue (30m): ${task.employee_name || "Employee"} - ${task.task_title}`,
+                message: `${task.employee_name || "Employee"} has not submitted a 30-minute progress report for task "${task.task_title}". Report status is now OVERDUE (30-minute grace period active before Absent at 60 minutes).`,
+                type: "warning",
+                link: "/task-management",
+                io,
+                activityType: "admin_report_overdue",
+                entityId: `${task.assigned_to}_${task.task_id}_${Math.floor(baselineTime / 60000)}`,
+                taskTitle: task.task_title,
+                sinceTimestamp: baselineTime
+              });
+
+              if (adminNotif && !adminNotif.duplicate) {
+                remindersCount++;
+              }
+            }
+          }
+        }
+      }
+
+      // Period 3: Report Overdue Exceeding 30-Minute Grace (elapsedMinutes >= 60, i.e. overdueMinutes >= 30)
+      // Total 60 minutes deadline expired: Automatically mark attendance as ABSENT!
+      // Attendance is marked Absent only once after 60 minutes.
+      if (overdueMinutes >= OVERDUE_GRACE_MINUTES) {
+        // Fetch employee attendance for today
+        const attRes = await query(
+          `SELECT id, status, is_admin_locked, penalty_status, check_in, check_out, breaks, sessions, accumulated_working_minutes, duration_minutes, auto_checked_out
+           FROM attendance 
+           WHERE user_id = $1 AND date = $2
+           ORDER BY check_in DESC NULLS LAST, created_at DESC LIMIT 1`,
+          [task.assigned_to, today]
+        );
+
+        let attRecord = attRes.rows[0];
+
+        // Ensure attendance is marked Absent only once after 60 minutes
+        const isAlreadyAbsentAndLocked = Boolean(
+          attRecord &&
+          attRecord.status === 'absent' &&
+          attRecord.is_admin_locked &&
+          attRecord.penalty_status === 'missed_hourly_report_penalty'
+        );
+
+        // 1. Immediately apply SLA penalty on the task if not already applied
+        if (!task.sla_penalty_applied) {
+          await query(
+            `UPDATE tasks SET sla_penalty_applied = TRUE, overdue = TRUE, updated_at = NOW() WHERE id = $1`,
+            [task.task_id]
+          ).catch(() => {});
+          task.sla_penalty_applied = true;
+
+          if (io) {
+            io.to(`user_${task.assigned_to}`).emit("task_updated", { id: task.task_id, sla_penalty_applied: true, overdue: true });
+            io.emit("task_updated", { id: task.task_id, sla_penalty_applied: true, overdue: true });
+          }
+        }
+
+        if (isAlreadyAbsentAndLocked) {
+          continue;
+        }
+
+        const penaltyReason = `Progress report on task "${task.task_title}" was not submitted within 60 minutes (30m interval + 30m overdue grace). Attendance marked Absent and automatically checked out.`;
+        let attId = attRecord?.id || `${task.assigned_to}_${today}`;
+        const now = new Date();
+        const nowIso = now.toISOString();
+
+        let totalDayMins = 0;
+        let finalSessions = [];
+        let finalCheckout = nowIso;
+
+        if (attRecord) {
+          penaltyCount++;
+
+          let breaks = Array.isArray(attRecord.breaks) ? [...attRecord.breaks] : [];
+          let totalBreakMinutes = 0;
+          breaks.forEach(b => {
+            if (b.start && b.end) {
+              totalBreakMinutes += Math.max(0, Math.floor((new Date(b.end) - new Date(b.start)) / 60000));
+            } else if (b.start && !b.end) {
+              b.end = nowIso;
+              const dur = Math.max(0, Math.floor((now.getTime() - new Date(b.start).getTime()) / 60000));
+              b.durationMinutes = dur;
+              totalBreakMinutes += dur;
+            }
+          });
+
+          let rawSessions = Array.isArray(attRecord.sessions) ? [...attRecord.sessions] : [];
+          const cleanSessions = [];
+          const seenCheckIns = new Set();
+          let computedTotalDayMins = 0;
+
+          rawSessions.forEach((s) => {
+            if (!s || !s.checkIn) return;
+            const inMs = new Date(s.checkIn).getTime();
+            const key = Math.floor(inMs / 10000);
+            if (seenCheckIns.has(key)) return;
+            seenCheckIns.add(key);
+
+            let cOut = s.checkOut;
+            let dur = Number(s.durationMinutes) || 0;
+            if (!cOut) {
+              cOut = nowIso;
+              dur = Math.max(1, Math.floor((now.getTime() - inMs) / 60000) - totalBreakMinutes);
+            } else if (dur <= 0 && s.checkOut) {
+              dur = Math.max(1, Math.floor((new Date(s.checkOut).getTime() - inMs) / 60000));
+            }
+            cleanSessions.push({
+              ...s,
+              checkOut: cOut,
+              durationMinutes: dur
+            });
+            if (cOut) {
+              computedTotalDayMins += dur;
+            }
+          });
+
+          // If cleanSessions had no sessions but check_in exists, record it
+          if (cleanSessions.length === 0 && attRecord.check_in) {
+            const inDate = new Date(attRecord.check_in);
+            const inMs = inDate.getTime();
+            let dur = Math.max(1, Math.floor((now.getTime() - inMs) / 60000) - totalBreakMinutes);
+            if (dur >= 1440) {
+              const inMinsOfDay = inDate.getHours() * 60 + inDate.getMinutes();
+              const outMinsOfDay = now.getHours() * 60 + now.getMinutes();
+              const sameDayMins = outMinsOfDay >= inMinsOfDay ? (outMinsOfDay - inMinsOfDay) : (1440 - inMinsOfDay + outMinsOfDay);
+              dur = Math.min(1440, Math.max(1, sameDayMins - totalBreakMinutes));
+            }
+            cleanSessions.push({
+              sessionId: `sess_${inMs}_1`,
+              checkIn: new Date(attRecord.check_in).toISOString(),
+              checkOut: nowIso,
+              durationMinutes: dur,
+              breaks
+            });
+            computedTotalDayMins = dur;
+          }
+
+          totalDayMins = Math.min(1440, computedTotalDayMins || attRecord.duration_minutes || 0);
+          finalSessions = cleanSessions;
+          finalCheckout = attRecord.check_out || nowIso;
+
+          await query(
+            `UPDATE attendance
+             SET status = 'absent',
+                 check_out = COALESCE(check_out, $1),
+                 auto_checked_out = TRUE,
+                 penalty_status = COALESCE(penalty_status, 'missed_hourly_report_penalty'),
+                 is_admin_locked = TRUE,
+                 penalty_applied_at = COALESCE(penalty_applied_at, NOW()),
+                 penalty_reason = $2,
+                 penalized_by_task_id = COALESCE(penalized_by_task_id, $3),
+                 duration_minutes = $4,
+                 accumulated_working_minutes = $4,
+                 sessions = $5,
+                 breaks = $6,
+                 updated_at = NOW()
+             WHERE id = $7`,
+            [finalCheckout, penaltyReason, task.task_id, totalDayMins, JSON.stringify(finalSessions), JSON.stringify(breaks), attId]
+          );
+
+          // Clean up any extra duplicate rows for this user on this day
+          await query(
+            `DELETE FROM attendance WHERE user_id = $1 AND date = $2 AND id != $3`,
+            [task.assigned_to, today, attId]
+          ).catch(() => {});
+        } else {
+          penaltyCount++;
+          attId = `${task.assigned_to}_${today}`;
+          await query(
+            `INSERT INTO attendance (
+              id, user_id, company_id, date, status, check_out, auto_checked_out, penalty_status,
+              is_admin_locked, penalty_applied_at, penalty_reason, penalized_by_task_id,
+              duration_minutes, accumulated_working_minutes, sessions, breaks,
+              created_at, updated_at
+            )
+            VALUES ($1, $2, $3, $4, 'absent', NOW(), TRUE, 'missed_hourly_report_penalty', TRUE, NOW(), $5, $6, 0, 0, '[]'::jsonb, '[]'::jsonb, NOW(), NOW())
+            ON CONFLICT (id) DO UPDATE SET
+              status = 'absent',
+              check_out = COALESCE(attendance.check_out, NOW()),
+              auto_checked_out = TRUE,
+              penalty_status = 'missed_hourly_report_penalty',
+              is_admin_locked = TRUE,
+              penalty_applied_at = NOW(),
+              penalty_reason = EXCLUDED.penalty_reason,
+              penalized_by_task_id = EXCLUDED.penalized_by_task_id,
+              updated_at = NOW()`,
+            [attId, task.assigned_to, task.company_id, today, penaltyReason, task.task_id]
+          );
+        }
+
+        const notifKey = `auto_checkout_${task.assigned_to}`;
+        if (!penalizedUsers.has(notifKey)) {
+          penalizedUsers.add(notifKey);
+
+          const notifTitle = "Attendance Marked Absent & Auto Checked Out";
+          const notifMsg = `Your progress report on task "${task.task_title}" was not submitted within 60 minutes (30m interval + 30m overdue grace). Your attendance has been marked Absent and automatically checked out.`;
+
+          await sendNotificationOnce({
+            userId: task.assigned_to,
+            title: notifTitle,
+            message: notifMsg,
+            type: "error",
+            link: "/task-management",
+            io,
+            activityType: "absent_penalty",
+            entityId: `${task.task_id}_checkout`,
+            taskTitle: task.task_title,
+            sinceTimestamp: baselineTime
+          });
+
+          // Notification to Company Admins
+          if (task.company_id) {
+            const adminsRes = await query(
+              `SELECT id FROM users WHERE company_id = $1 AND role IN ('admin', 'superadmin')`,
+              [task.company_id]
+            );
+
+            for (const admin of adminsRes.rows) {
+              await sendNotificationOnce({
+                userId: admin.id,
+                title: "Employee Absent & Checked Out (Report Overdue > 30m, 60m Total)",
+                message: `${task.employee_name || "Employee"} did not submit a progress report on task "${task.task_title}" within 60 minutes (report overdue for > 30 minutes). Attendance marked Absent and automatically checked out.`,
+                type: "warning",
+                link: "/task-management",
+                io,
+                activityType: "admin_absent_alert",
+                entityId: `${task.assigned_to}_${task.task_id}_checkout`,
+                taskTitle: task.task_title,
+                sinceTimestamp: baselineTime
+              });
+            }
+          }
+
+          // Socket.IO Real-Time Broadcast
+          if (io) {
+            const payload = {
+              attendanceId: attId,
+              userId: task.assigned_to,
+              companyId: task.company_id,
+              employeeName: task.employee_name,
+              status: "absent",
+              is_admin_locked: true,
+              isAttendanceLocked: true,
+              auto_checked_out: true,
+              check_out: finalCheckout,
+              checkOutTime: finalCheckout,
+              check_in: attRecord?.check_in || null,
+              checkInTime: attRecord?.check_in || null,
+              sessions: finalSessions,
+              totalWorkingMinutes: totalDayMins,
+              durationMinutes: totalDayMins,
+              duration_minutes: totalDayMins,
+              accumulated_working_minutes: totalDayMins,
+              accumulatedWorkingMinutes: totalDayMins,
+              penaltyType: "missed_hourly_report_penalty",
+              penalty_status: "missed_hourly_report_penalty",
+              penaltyReason,
+              taskId: task.task_id,
+              taskTitle: task.task_title,
+              elapsedMinutes
+            };
+            io.to(`user_${task.assigned_to}`).emit("attendance_penalty_applied", payload);
+            io.to(`user_${task.assigned_to}`).emit("attendance_updated", payload);
+            if (task.company_id) {
+              io.to(`company_${task.company_id}`).emit("attendance_penalty_applied", payload);
+              io.to(`company_${task.company_id}`).emit("attendance_updated", payload);
+            }
+            io.emit("attendance_penalty_applied", payload);
+            io.emit("attendance_updated", payload);
+          }
+        }
+      }
+    }
+
+    // 2. Also check general active check-ins (only for employees without assigned tasks)
+    let sql = `
+      SELECT a.id as attendance_id, a.user_id, a.company_id, a.check_in, a.date, a.updated_at,
+             u.name as employee_name, u.email as employee_email,
+             c.settings as company_settings
+      FROM attendance a
+      JOIN users u ON a.user_id = u.id
+      LEFT JOIN companies c ON a.company_id = c.id
+      WHERE a.date >= (CURRENT_DATE - INTERVAL '1 day')
+        AND a.check_in IS NOT NULL
+        AND a.check_out IS NULL
+        AND a.status = 'present'
+        AND (a.is_admin_locked IS FALSE OR a.is_admin_locked IS NULL)
+    `;
+    const params = [];
+    if (targetCompanyId) {
+      params.push(targetCompanyId);
+      sql += ` AND a.company_id = $${params.length}`;
+    }
+
+    const activeAtt = await query(sql, params);
+
+    for (const record of activeAtt.rows) {
+      if (penalizedUsers.has(record.user_id)) continue;
+
+      // An employee's progress reporting is governed STRICTLY per assigned task in Section 1 above.
+      // If employee has active tasks, Section 1 already handled them; skip here to avoid shift-duration false penalties!
+      const activeTasksCheck = await query(
+        `SELECT id FROM tasks 
+         WHERE assigned_to = $1 
+           AND status NOT IN ('completed', 'cancelled', 'suspended')
+         LIMIT 1`,
+        [record.user_id]
+      );
+
+      if (activeTasksCheck.rows.length > 0) {
+        continue;
+      }
+
+      // If employee has NO active tasks -> no task progress reporting required -> skip completely!
+      continue;
+    }
+
+    return { remindersCount, penaltyCount };
+  } catch (err) {
+    console.error("❌ [ComplianceSupervisor] runHourlyReportingComplianceCheck error:", err);
+    return { remindersCount: 0, penaltyCount: 0 };
+  }
+};
+
+/**
+ * Start the background compliance supervisor daemon
+ */
+export const startComplianceSupervisor = (io, intervalMs = 60000) => {
+  console.log("🛡️ [ComplianceSupervisor] Task & Progress Reporting SLA Supervisor started (60s tick).");
+
+  // Initial immediate check
+  setTimeout(() => {
+    checkComplianceNow(io).catch(() => {});
+  }, 3000);
+
+  // Periodic recurring check
+  const intervalId = setInterval(() => {
+    checkComplianceNow(io).catch(err => {
+      console.error("❌ [ComplianceSupervisor] Tick error:", err);
+    });
+  }, intervalMs);
+
+  return intervalId;
+};

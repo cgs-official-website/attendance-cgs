@@ -1,8 +1,7 @@
 import React, { useState } from "react";
 import { useNavigate, Link } from "react-router-dom";
-import { useAuth } from "../context/AuthContext";
 import { useToast } from "../context/ToastContext";
-import { createCompany, registerUser, assignCompanyToUser, db } from "../firebase";
+import { registerWorkspace } from "../firebase";
 import { Sparkles, ShieldCheck, BarChart, Building, User, FileText, Lock, Mail, Eye, EyeOff, CheckCircle2 } from "lucide-react";
 import Logo from "../components/Logo";
 
@@ -28,7 +27,6 @@ export default function PurchaseOrganization() {
   
   const { showToast } = useToast();
   const navigate = useNavigate();
-  const { login } = useAuth(); // Need to auto-login after creation
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -42,56 +40,27 @@ export default function PurchaseOrganization() {
 
     setLoading(true);
     try {
-      // 0. Pre-generate the Company ID client-side
-      let pregeneratedCompanyId = "";
-      try {
-        const { collection, doc } = await import("firebase/firestore");
-        if (db) {
-          const compRef = doc(collection(db, "companies"));
-          pregeneratedCompanyId = compRef.id;
-        } else {
-          pregeneratedCompanyId = "comp-" + Math.random().toString(36).substr(2, 9);
-        }
-      } catch (err) {
-        pregeneratedCompanyId = "comp-" + Math.random().toString(36).substr(2, 9);
-      }
+      const slug = orgName.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-').replace(/^-|-$/g, '');
 
-      // 1. Create the Admin User, passing the pregenerated companyId directly!
-      const userObj = await registerUser(
-        adminName,
-        "Administration",
-        adminProgram,
-        adminEmail,
-        adminPassword,
-        shiftStart,
-        shiftEnd,
-        25, 10, 6, "", "", [], [], adminProgram, "Company Admin", false, "ADMIN-01", "", "admin", pregeneratedCompanyId
-      );
-
-      // 2. Generate slug from org name
-      const slug = orgName.toLowerCase().replace(/[^a-z0-9-]/g, '').replace(/-+/g, '-');
-
-      // 3. Create the Company with metadata and pending status
-      const company = await createCompany({
-        id: pregeneratedCompanyId,
-        name: orgName,
+      await registerWorkspace({
+        orgName,
         slug,
-        adminId: userObj.uid,
         serviceType,
         orgSize,
         ceoName,
         gstNumber,
         plan: selectedPlan,
-        modules: [],
+        adminName,
+        adminEmail,
+        adminPassword,
+        programType: adminProgram,
+        shiftStart,
+        shiftEnd,
         status: "pending"
       });
 
-      // 4. Auto login as the new admin
-      await login(adminEmail, adminPassword);
-      
       showToast("Registration submitted. Your module is pending approval.", "success");
       navigate("/admin");
-      
     } catch (error) {
       console.error(error);
       showToast(error.message || "Failed to register organization.", "error");

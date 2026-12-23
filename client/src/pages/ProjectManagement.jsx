@@ -18,7 +18,9 @@ import {
   deleteWeeklyReport,
   updateUserTasks,
   updateUserProjects,
-  updateUserRecord
+  updateUserRecord,
+  assignTask,
+  deleteTask
 } from "../firebase";
 import { useModal } from "../context/ModalContext";
 import { Search, Plus, Calendar, Clock, Edit2, Trash2, CheckCircle, XCircle, ChevronRight, UserPlus, Users, X, FileText, Download, MessageSquare, Briefcase, Sparkles, Zap, Eye, AlertCircle } from "lucide-react";
@@ -1183,6 +1185,9 @@ export default function ProjectManagement() {
     if (!projectNameInput || !projectStartDate || !projectEndDate || !projectManagerId) {
       return showToast("Please fill in all fields", "warning");
     }
+    if (projectEndDate < projectStartDate) {
+      return showToast("End date must be on or after the start date", "warning");
+    }
 
     try {
       const selectedManager = allUsers.find(u => u.uid === projectManagerId);
@@ -1322,23 +1327,62 @@ export default function ProjectManagement() {
 
     let currentTasks = [...(taskTargetUser.tasks || [])];
     
+    const durHours = Number(newTaskDuration) || 1;
+    const assignedTime = new Date().toISOString();
+    const calculatedDeadline = new Date(Date.now() + durHours * 3600 * 1000).toISOString();
+    
     if (editingTaskIndex !== null) {
+      const existing = currentTasks[editingTaskIndex];
+      const baseMs = existing?.assignedAt ? new Date(existing.assignedAt).getTime() : Date.now();
+      const candidateDeadline = new Date(baseMs + durHours * 3600 * 1000).getTime();
+      const updatedDeadline = new Date(Math.max(Date.now() + durHours * 3600 * 1000, candidateDeadline)).toISOString();
       currentTasks[editingTaskIndex] = {
         ...currentTasks[editingTaskIndex],
         title: newTaskTitle,
-        duration: newTaskDuration,
-        project: newTaskProject
-      };
-    } else {
-      currentTasks.push({
-        id: "task_" + Date.now(),
-        title: newTaskTitle,
-        duration: newTaskDuration,
+        duration: durHours,
+        durationMinutes: durHours * 60,
+        deadline: updatedDeadline,
+        dueDate: updatedDeadline,
         project: newTaskProject,
         completed: false,
-        assignedBy: currentUser.uid,
-        assignedAt: new Date().toISOString()
-      });
+        overdue: false,
+        sla_penalty_applied: false
+      };
+    } else {
+      // Check if an active task with this exact title already exists for this user to avoid conflicting duplicate
+      const existingIdx = currentTasks.findIndex(
+        t => !t.completed && (t.title || "").trim().toLowerCase() === newTaskTitle.trim().toLowerCase()
+      );
+      if (existingIdx !== -1) {
+        currentTasks[existingIdx] = {
+          ...currentTasks[existingIdx],
+          title: newTaskTitle,
+          duration: durHours,
+          durationMinutes: durHours * 60,
+          deadline: calculatedDeadline,
+          dueDate: calculatedDeadline,
+          project: newTaskProject,
+          assignedAt: assignedTime,
+          completed: false,
+          overdue: false,
+          sla_penalty_applied: false
+        };
+      } else {
+        currentTasks.push({
+          id: "task_" + Date.now(),
+          title: newTaskTitle,
+          duration: durHours,
+          durationMinutes: durHours * 60,
+          deadline: calculatedDeadline,
+          dueDate: calculatedDeadline,
+          project: newTaskProject,
+          completed: false,
+          assignedBy: currentUser.uid,
+          assignedAt: assignedTime,
+          overdue: false,
+          sla_penalty_applied: false
+        });
+      }
     }
 
     try {
@@ -1350,7 +1394,7 @@ export default function ProjectManagement() {
           "New Task Assigned",
           `You have been assigned a new task: "${newTaskTitle}" (${newTaskDuration}h) by ${currentUser.name}.`,
           "task",
-          "/dashboard?tab=tasks"
+          "/task-management"
         );
         showToast("Task assigned & user notified", "success");
       } else {
@@ -1372,8 +1416,8 @@ export default function ProjectManagement() {
     setEditProjectData({
       id: proj.id,
       name: proj.name || "",
-      startDate: proj.startDate !== "-" ? proj.startDate : "",
-      endDate: proj.endDate !== "-" ? proj.endDate : "",
+      startDate: (proj.startDate && proj.startDate !== "-") ? proj.startDate : (proj.start_date && proj.start_date !== "-" ? proj.start_date : ""),
+      endDate: (proj.endDate && proj.endDate !== "-") ? proj.endDate : (proj.end_date && proj.end_date !== "-" ? proj.end_date : ""),
       managerId: proj.managerId || "",
       status: isStandardStatus ? (proj.status || "Ongoing") : "Other",
       customStatus: isStandardStatus ? "" : proj.status
@@ -1383,6 +1427,9 @@ export default function ProjectManagement() {
 
   const handleSaveProjectEdits = async (e) => {
     e.preventDefault();
+    if (editProjectData.startDate && editProjectData.endDate && editProjectData.endDate < editProjectData.startDate) {
+      return showToast("End date must be on or after the start date", "warning");
+    }
     try {
       const finalStatus = editProjectData.status === "Other" ? (editProjectData.customStatus || "Ongoing") : editProjectData.status;
       const updates = {
@@ -1439,12 +1486,17 @@ export default function ProjectManagement() {
 
   const handleDeleteTask = async (taskIdx) => {
     showConfirm("Delete Task", "Are you sure you want to delete this task?", async () => {
-      let currentTasks = taskTargetUser.tasks || [];
+      let currentTasks = [...(taskTargetUser.tasks || [])];
+      const taskToDelete = currentTasks[taskIdx];
       currentTasks.splice(taskIdx, 1);
       
       try {
         await updateUserTasks(taskTargetUser.uid, currentTasks);
-        showToast("Task deleted", "success");
+        if (taskToDelete?.id) {
+          await deleteTask(taskToDelete.id).catch(() => {});
+        }
+        setTaskTargetUser(prev => prev ? { ...prev, tasks: currentTasks } : null);
+        showToast("Task deleted successfully", "success");
       } catch (err) {
         showToast("Failed to delete task", "error");
       }
@@ -2021,16 +2073,13 @@ export default function ProjectManagement() {
               ) : (
                 paginatedTeam.map((member) => {
                   const tasks = member.tasks || [];
-                  const totalEstimatedHours = tasks.reduce((sum, t) => sum + (Number(t.duration) || 0), 0);
-                  const totalTrackedHours = tasks.reduce((sum, t) => sum + calculateTimeSpent(allTaskReports[t.id] || []), 0);
-                  
-                  let progress = 0;
-                  if (totalEstimatedHours > 0) {
-                    progress = Math.min(100, Math.round((totalTrackedHours / totalEstimatedHours) * 100));
-                  } else {
-                    const completed = tasks.filter(t => t.completed).length;
-                    progress = tasks.length > 0 ? Math.round((completed / tasks.length) * 100) : 0;
-                  }
+                  const completedCount = tasks.filter(t => Boolean(
+                    t.completed === true || 
+                    t.completed === "true" || 
+                    t.isCompleted === true || 
+                    (typeof t.status === "string" && t.status.toLowerCase() === "completed")
+                  )).length;
+                  const progress = tasks.length > 0 ? Math.min(100, Math.round((completedCount / tasks.length) * 100)) : 0;
 
                   return (
                     <tr key={member.uid} className="border-b border-border-card/50 hover:bg-bg-base/30 transition-colors group">
@@ -3271,7 +3320,13 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-3.5 py-2.5 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all"
                     value={projectStartDate}
-                    onChange={(e) => setProjectStartDate(e.target.value)}
+                    onChange={(e) => {
+                      const newStart = e.target.value;
+                      setProjectStartDate(newStart);
+                      if (projectEndDate && newStart && newStart > projectEndDate) {
+                        setProjectEndDate("");
+                      }
+                    }}
                     required
                   />
                 </div>
@@ -3281,6 +3336,7 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-3.5 py-2.5 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all"
                     value={projectEndDate}
+                    min={projectStartDate || undefined}
                     onChange={(e) => setProjectEndDate(e.target.value)}
                     required
                   />
@@ -3304,7 +3360,7 @@ export default function ProjectManagement() {
 
               <div className="flex justify-end gap-3 pt-4 border-t border-border-card mt-4">
                 <button type="button" onClick={() => setShowCreateProjectModal(false)} className="py-2 px-4 border border-border-card rounded-[10px] text-xs font-bold text-text-sec hover:bg-bg-base cursor-pointer">Cancel</button>
-                <button type="submit" disabled={!projectNameInput || !projectStartDate || !projectEndDate || !projectManagerId} className="py-2 px-4 bg-brand-primary hover:bg-brand-hover text-white rounded-[10px] text-xs font-bold transition-colors cursor-pointer disabled:opacity-50">
+                <button type="submit" disabled={!projectNameInput || !projectStartDate || !projectEndDate || !projectManagerId || (projectStartDate && projectEndDate && projectEndDate < projectStartDate)} className="py-2 px-4 bg-brand-primary hover:bg-brand-hover text-white rounded-[10px] text-xs font-bold transition-colors cursor-pointer disabled:opacity-50">
                   Create Project
                 </button>
               </div>
@@ -3346,7 +3402,14 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-3.5 py-2.5 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all"
                     value={editProjectData.startDate}
-                    onChange={(e) => setEditProjectData({ ...editProjectData, startDate: e.target.value })}
+                    onChange={(e) => {
+                      const newStart = e.target.value;
+                      setEditProjectData(prev => ({
+                        ...prev,
+                        startDate: newStart,
+                        endDate: (prev.endDate && newStart && newStart > prev.endDate) ? "" : prev.endDate
+                      }));
+                    }}
                     required
                   />
                 </div>
@@ -3356,6 +3419,7 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-3.5 py-2.5 border border-border-card rounded-[12px] bg-bg-base/30 text-xs text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all"
                     value={editProjectData.endDate}
+                    min={editProjectData.startDate || undefined}
                     onChange={(e) => setEditProjectData({ ...editProjectData, endDate: e.target.value })}
                     required
                   />
@@ -3407,7 +3471,7 @@ export default function ProjectManagement() {
 
               <div className="pt-4 flex justify-end gap-2 border-t border-border-card">
                 <button type="button" onClick={() => setShowEditProjectModal(false)} className="py-2 px-4 border border-border-card rounded-[10px] text-xs font-bold text-text-sec hover:bg-bg-base cursor-pointer">Cancel</button>
-                <button type="submit" className="py-2 px-6 bg-brand-primary hover:bg-brand-hover text-white rounded-[10px] text-xs font-bold shadow-md shadow-brand-primary/20 transition-all cursor-pointer">Save Changes</button>
+                <button type="submit" disabled={Boolean(editProjectData.startDate && editProjectData.endDate && editProjectData.endDate < editProjectData.startDate)} className="py-2 px-6 bg-brand-primary hover:bg-brand-hover text-white rounded-[10px] text-xs font-bold shadow-md shadow-brand-primary/20 transition-all cursor-pointer disabled:opacity-50">Save Changes</button>
               </div>
             </form>
           </div>
@@ -3710,7 +3774,13 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-4 py-2.5 border border-border-card rounded-[12px] bg-bg-base/40 text-xs font-medium text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all cursor-pointer"
                     value={weeklyReportStartDate}
-                    onChange={(e) => setWeeklyReportStartDate(e.target.value)}
+                    onChange={(e) => {
+                      const newStart = e.target.value;
+                      setWeeklyReportStartDate(newStart);
+                      if (weeklyReportEndDate && newStart && newStart > weeklyReportEndDate) {
+                        setWeeklyReportEndDate("");
+                      }
+                    }}
                     required
                   />
                 </div>
@@ -3722,6 +3792,7 @@ export default function ProjectManagement() {
                     type="date" 
                     className="w-full px-4 py-2.5 border border-border-card rounded-[12px] bg-bg-base/40 text-xs font-medium text-text-main outline-none focus:bg-bg-card focus:border-brand-primary transition-all cursor-pointer"
                     value={weeklyReportEndDate}
+                    min={weeklyReportStartDate || undefined}
                     onChange={(e) => setWeeklyReportEndDate(e.target.value)}
                     required
                   />

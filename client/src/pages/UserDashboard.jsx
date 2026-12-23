@@ -8,6 +8,7 @@ import { useToast } from "../context/ToastContext";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid, Cell } from 'recharts';
 import {
+  apiFetch,
   checkIn,
   checkOut,
   startBreak,
@@ -28,6 +29,7 @@ import {
   getFaceEnrollmentStatus,
   verifyFaceSession
 } from "../firebase";
+import { fetchMyEmployeePayslips } from "../services/globalPayrollApi";
 import CameraCapture from "../components/CameraCapture";
 import { getDoc, doc } from "firebase/firestore";
 import { resolveLocationName, getDistanceFromLatLonInMeters, isPointInPolygon } from "../utils/locationHelper";
@@ -63,14 +65,17 @@ import {
   IndianRupee,
   Banknote,
   FileText,
-  Download
+  Download,
+  Lock,
+  ShieldAlert
 } from "lucide-react";
 import CustomDateRangePicker from "../components/CustomDateRangePicker";
+import { formatDisplayDate, calculateLeaveDuration, getCleanDateOnly, hasDateOverlap } from "../utils/dateUtils";
 
 
 const numberToWords = (num) => {
-  const a = ['','one ','two ','three ','four ', 'five ','six ','seven ','eight ','nine ','ten ','eleven ','twelve ','thirteen ','fourteen ','fifteen ','sixteen ','seventeen ','eighteen ','nineteen '];
-  const b = ['', '', 'twenty','thirty','forty','fifty', 'sixty','seventy','eighty','ninety'];
+  const a = ['', 'one ', 'two ', 'three ', 'four ', 'five ', 'six ', 'seven ', 'eight ', 'nine ', 'ten ', 'eleven ', 'twelve ', 'thirteen ', 'fourteen ', 'fifteen ', 'sixteen ', 'seventeen ', 'eighteen ', 'nineteen '];
+  const b = ['', '', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety'];
   if (!num && num !== 0) return '';
   num = Math.round(Number(num));
   if ((num = num.toString()).length > 9) return 'overflow';
@@ -86,7 +91,7 @@ const numberToWords = (num) => {
 };
 
 export default function UserDashboard() {
-  const { currentUser } = useAuth();
+  const { currentUser, updateCurrentUserState } = useAuth();
   const { showToast } = useToast();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -136,7 +141,7 @@ export default function UserDashboard() {
               }
             }
           }
-        } catch(e) { console.warn("Failed to load env config", e); }
+        } catch (e) { console.warn("Failed to load env config", e); }
       }
     };
     fetchEnv();
@@ -177,19 +182,30 @@ export default function UserDashboard() {
   const [showPayslipModal, setShowPayslipModal] = useState(false);
   const [selectedPayslip, setSelectedPayslip] = useState(null);
   const [companyName, setCompanyName] = useState("");
-  const [companyPayrollSettings, setCompanyPayrollSettings] = useState({ pf: true, esi: true, pt: true, insurance: false, insuranceAmount: 0 });
+  const [companyPayrollSettings, setCompanyPayrollSettings] = useState({
+    pf: true,
+    esi: true,
+    workingDays: 30,
+    basicPercentage: 50,
+    otherAllowancePercentage: 30
+  });
   const [companyLogo, setCompanyLogo] = useState("");
   const [companyAddress, setCompanyAddress] = useState("");
 
   useEffect(() => {
     if (currentUser?.companyId) {
       const unsub = listenToCompany(currentUser.companyId, (data) => {
-        if(data) {
+        if (data) {
           setCompanyName(data.name || "ZUNA HRMS");
           setCompanyLogo(data.logoBase64 || "");
           setCompanyAddress(data.address || "");
           if (data.payrollSettings) {
-            setCompanyPayrollSettings(data.payrollSettings);
+            setCompanyPayrollSettings({
+              basicPercentage: 50,
+              otherAllowancePercentage: 30,
+              workingDays: 30,
+              ...data.payrollSettings
+            });
           }
         }
       });
@@ -216,6 +232,7 @@ export default function UserDashboard() {
   const [endDate, setEndDate] = useState("");
   const [leaveReason, setLeaveReason] = useState("");
   const [isEmergency, setIsEmergency] = useState(false);
+  const [isLeaveOverlapping, setIsLeaveOverlapping] = useState(false);
   const [myLeaveRequests, setMyLeaveRequests] = useState([]);
   const [selectedPaidLeaveDetail, setSelectedPaidLeaveDetail] = useState(null);
 
@@ -228,66 +245,129 @@ export default function UserDashboard() {
 
   const toastShownRef = useRef(false);
 
-  const isOnBreak = !!(todayLog && (
-    todayLog.status === "on-break" || 
+  const isAttendanceLocked = !!(todayLog && (
+    todayLog.is_admin_locked === true ||
+    Boolean(todayLog.penalty_status) ||
+    todayLog.status === "absent"
+  ));
+  const isCheckedOut = !isAttendanceLocked && !!(todayLog && (
+    todayLog.status === "checked-out" ||
+    todayLog.status === "completed" ||
+    (Boolean(todayLog.check_out) && todayLog.status !== "checked-in" && todayLog.status !== "present")
+  ));
+  const isOnBreak = !isAttendanceLocked && !isCheckedOut && !!(todayLog && (
+    todayLog.status === "on-break" ||
     (Array.isArray(todayLog.breaks) && todayLog.breaks.some(b => !b.end && !b.resumeTime))
   ));
-  const isCheckedOut = !isOnBreak && !!(todayLog && (
-    todayLog.status === "checked-out" || 
-    todayLog.status === "completed" || 
-    !!todayLog.check_out
-  ));
-  const isCheckedIn = !isOnBreak && !isCheckedOut && !!(todayLog && (
-    todayLog.status === "checked-in" || 
-    todayLog.status === "in-progress" || 
-    todayLog.status === "present" || 
-    (todayLog.check_in && !todayLog.check_out)
+  const isCheckedIn = !isAttendanceLocked && !isOnBreak && !isCheckedOut && !!(todayLog && (
+    todayLog.status === "checked-in" ||
+    todayLog.status === "in-progress" ||
+    todayLog.status === "present" ||
+    (Boolean(todayLog.check_in) && !todayLog.check_out)
   ));
 
   const getElapsedWorkingMs = () => {
     if (!todayLog) return 0;
-    
-    // If today is checked out and totalWorkingMinutes is calculated
-    if (isCheckedOut && todayLog.totalWorkingMinutes !== undefined) {
-      return (todayLog.totalWorkingMinutes || 0) * 60 * 1000;
+
+    // If today is checked out OR attendance is locked/absent/auto-checked-out,
+    // freeze duration immediately at total completed duration and NEVER use currentTime
+    if (isCheckedOut || isAttendanceLocked || todayLog.status === "absent" || todayLog.auto_checked_out) {
+      if (todayLog.totalWorkingMinutes !== undefined && todayLog.totalWorkingMinutes !== null) {
+        return (Number(todayLog.totalWorkingMinutes) || 0) * 60 * 1000;
+      }
+      if (todayLog.duration_minutes !== undefined && todayLog.duration_minutes !== null) {
+        return (Number(todayLog.duration_minutes) || 0) * 60 * 1000;
+      }
+      if (todayLog.durationMinutes !== undefined && todayLog.durationMinutes !== null) {
+        return (Number(todayLog.durationMinutes) || 0) * 60 * 1000;
+      }
+      if (Array.isArray(todayLog.sessions) && todayLog.sessions.length > 0) {
+        const totalSessionMins = todayLog.sessions.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0);
+        return totalSessionMins * 60 * 1000;
+      }
+      const activeIn = todayLog.latestCheckInTime || todayLog.lastCheckInTime || todayLog.checkInTime || todayLog.check_in;
+      const activeOut = todayLog.checkOutTime || todayLog.check_out || todayLog.penalty_applied_at;
+      if (activeIn && activeOut) {
+        const inD = new Date(activeIn);
+        const outD = new Date(activeOut);
+        if (!isNaN(inD) && !isNaN(outD) && outD >= inD) {
+          let breakMs = 0;
+          const bList = Array.isArray(todayLog.breaks) ? todayLog.breaks : [];
+          bList.forEach(b => {
+            const s = b.start || b.startTime;
+            const e = b.end || b.resumeTime;
+            if (s && e) {
+              breakMs += Math.max(0, new Date(e).getTime() - new Date(s).getTime());
+            }
+          });
+          const exactMs = Math.max(0, outD.getTime() - inD.getTime() - breakMs);
+          const accumulatedMs = (Number(todayLog.accumulatedWorkingMinutes || todayLog.accumulated_working_minutes) || 0) * 60 * 1000;
+          return accumulatedMs + exactMs;
+        }
+      }
+      return (Number(todayLog.accumulatedWorkingMinutes || todayLog.accumulated_working_minutes) || 0) * 60 * 1000;
     }
 
-    const accumulatedMs = (todayLog.accumulatedWorkingMinutes || 0) * 60 * 1000;
+    // Active shift or On-Break
+    let accumulatedMs = 0;
+    let latestCheckIn = null;
+    let currentSessionBreaks = [];
 
-    const activeCheckIn = todayLog.lastCheckInTime || todayLog.checkInTime || todayLog.check_in;
-    if (!activeCheckIn) return accumulatedMs;
+    if (Array.isArray(todayLog.sessions) && todayLog.sessions.length > 0) {
+      // Completed sessions (deduplicated by checkIn timestamp)
+      const uniqueCompleted = [];
+      const seenCheckIns = new Set();
+      todayLog.sessions.filter(s => !!s.checkOut).forEach(s => {
+        if (!s.checkIn) return;
+        const key = Math.floor(new Date(s.checkIn).getTime() / 10000);
+        if (!seenCheckIns.has(key)) {
+          seenCheckIns.add(key);
+          uniqueCompleted.push(s);
+        }
+      });
+      accumulatedMs = uniqueCompleted.reduce((acc, s) => acc + (Number(s.durationMinutes) || 0), 0) * 60 * 1000;
 
-    const checkInDate = new Date(activeCheckIn);
-    const checkOutDate = (todayLog.checkOutTime || todayLog.check_out) ? new Date(todayLog.checkOutTime || todayLog.check_out) : currentTime;
-    
-    const sessionElapsedMs = checkOutDate.getTime() - checkInDate.getTime();
-    
+      // Active session (the latest session without checkOut)
+      const activeS = [...todayLog.sessions].reverse().find(s => !s.checkOut);
+      if (activeS) {
+        latestCheckIn = todayLog.check_in || activeS.checkIn;
+        currentSessionBreaks = Array.isArray(activeS.breaks) ? activeS.breaks : [];
+      } else if (todayLog.check_in && !todayLog.check_out) {
+        latestCheckIn = todayLog.check_in;
+        currentSessionBreaks = Array.isArray(todayLog.breaks) ? todayLog.breaks : [];
+      } else {
+        return accumulatedMs;
+      }
+    } else {
+      accumulatedMs = (Number(todayLog.accumulatedWorkingMinutes || todayLog.accumulated_working_minutes || todayLog.duration_minutes) || 0) * 60 * 1000;
+      latestCheckIn = todayLog.latestCheckInTime || todayLog.lastCheckInTime || todayLog.checkInTime || todayLog.check_in;
+      currentSessionBreaks = Array.isArray(todayLog.currentSessionBreaks) ? todayLog.currentSessionBreaks : (Array.isArray(todayLog.breaks) ? todayLog.breaks : []);
+    }
+
+    if (!latestCheckIn) return accumulatedMs;
+
+    const checkInDate = new Date(latestCheckIn);
+    if (isNaN(checkInDate.getTime())) return accumulatedMs;
+
+    const sessionElapsedMs = Math.max(0, currentTime.getTime() - checkInDate.getTime());
+
     let breakMs = 0;
-    const activeBreaks = (todayLog.sessions && todayLog.sessions.length > 0)
-      ? (todayLog.currentSessionBreaks || [])
-      : (todayLog.breaks || []);
-
-    if (activeBreaks && activeBreaks.length > 0) {
-      activeBreaks.forEach(b => {
+    if (currentSessionBreaks && currentSessionBreaks.length > 0) {
+      currentSessionBreaks.forEach(b => {
         const bStart = b.start || b.startTime;
         const bEnd = b.end || b.resumeTime;
         if (bStart) {
           const start = new Date(bStart);
-          const resume = bEnd ? new Date(bEnd) : ((todayLog.checkOutTime || todayLog.check_out) ? new Date(todayLog.checkOutTime || todayLog.check_out) : currentTime);
-          breakMs += (resume.getTime() - start.getTime());
+          const resume = bEnd ? new Date(bEnd) : currentTime;
+          if (!isNaN(start.getTime()) && !isNaN(resume.getTime())) {
+            breakMs += Math.max(0, resume.getTime() - start.getTime());
+          }
         }
       });
     }
-    
-    const currentSessionWorkingMs = Math.max(0, sessionElapsedMs - breakMs);
-    const totalWorkingMs = accumulatedMs + currentSessionWorkingMs;
 
-    // If total working time exceeds 9 hours, cap at 8 hours
-    if (totalWorkingMs > 9 * 60 * 60 * 1000) {
-      return 8 * 60 * 60 * 1000;
-    }
-    
-    return totalWorkingMs;
+    const currentSessionWorkingMs = Math.max(0, sessionElapsedMs - breakMs);
+    return accumulatedMs + currentSessionWorkingMs;
   };
 
   const formatDuration = (ms) => {
@@ -322,19 +402,19 @@ export default function UserDashboard() {
   const isForgotToCheckIn = (() => {
     if (loading) return false;
     if (currentUser.role === "admin") return false;
-    if (todayLog || isCheckedIn || isCheckedOut) return false;
-    
+    if (todayLog || isCheckedIn || isCheckedOut || isAttendanceLocked) return false;
+
     // Check if today is a weekday
     const day = currentTime.getDay();
     const isWeekday = day >= 1 && day <= 5;
     if (!isWeekday) return false;
-    
+
     // Parse shiftStart (e.g. "10:00")
-    if (!currentUser.shiftStart) return false;
-    const [startH, startM] = currentUser.shiftStart.split(":").map(Number);
+    if (!currentUser?.shiftStart) return false;
+    const [startH, startM] = String(currentUser.shiftStart).split(":").map(Number);
     const shiftStartToday = new Date(currentTime);
     shiftStartToday.setHours(startH, startM, 0, 0);
-    
+
     return currentTime > shiftStartToday && isWithinShiftHours();
   })();
 
@@ -358,24 +438,15 @@ export default function UserDashboard() {
     return `${formattedHours}:${formattedMinutes} ${ampm}`;
   };
 
-  // Ticking time effect
+  // Ticking time effect: only active when employee is actively checked in or on break
+  // Stops immediately on checkout, lock, or unmount so time does not run in the background
   useEffect(() => {
+    if (isCheckedOut || isAttendanceLocked || (!isCheckedIn && !isOnBreak)) {
+      return;
+    }
     const timer = setInterval(() => setCurrentTime(new Date()), 1000);
-    
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
-
-  return () => clearInterval(timer);
-  }, []);
+    return () => clearInterval(timer);
+  }, [isCheckedIn, isOnBreak, isCheckedOut, isAttendanceLocked]);
 
   // Reset pagination on tab change
   useEffect(() => {
@@ -395,7 +466,7 @@ export default function UserDashboard() {
     const unsubscribe = subscribeToUserLogs(currentUser.uid, (logs) => {
       setUserLogs(logs);
       const todayStr = getLocalDateString();
-      const today = logs.find(log => {
+      const todayLogs = (logs || []).filter(log => {
         if (!log) return false;
         const logDateStr = typeof log.date === "string" ? log.date.split("T")[0] : "";
         if (logDateStr === todayStr) return true;
@@ -403,7 +474,11 @@ export default function UserDashboard() {
         if (log.check_in && new Date(log.check_in).toDateString() === new Date().toDateString()) return true;
         return false;
       });
-      setTodayLog(today || null);
+      // If user attendance is locked or marked absent, prioritize locked record so dashboard immediately freezes and displays locked state
+      const lockedLog = todayLogs.find(l => l.is_admin_locked === true || l.status === "absent" || Boolean(l.penalty_status));
+      const activeLog = todayLogs.find(l => Boolean(l.check_in) && !l.check_out && !l.is_admin_locked && l.status !== "absent");
+      const today = lockedLog || activeLog || todayLogs[0] || null;
+      setTodayLog(today);
       setLoading(false);
     });
 
@@ -414,22 +489,31 @@ export default function UserDashboard() {
     const unsubscribeLeaves = subscribeToLeaveRequests(currentUser.companyId, (list) => {
       const items = Array.isArray(list) ? list : [];
       setMyLeaveRequests(items.filter(r => (r.userId || r.user_id) === currentUser.uid));
-      
+
       const todayStr = getLocalDateString();
-      const deptOnLeave = items.filter(r => 
-        r.status === "approved" && 
-        (r.userDept || r.department) === currentUser.department && 
+      const deptOnLeave = items.filter(r =>
+        r.status === "approved" &&
+        (r.userDept || r.department) === currentUser.department &&
         (r.userId || r.user_id) !== currentUser.uid &&
-        r.startDate <= todayStr && 
+        r.startDate <= todayStr &&
         r.endDate >= todayStr
       );
       setTeamOnLeaveCount(deptOnLeave.length);
+
+      // Re-sync user's latest leave quota balances from PostgreSQL
+      if (currentUser?.uid && typeof updateCurrentUserState === "function") {
+        apiFetch(`/users/${currentUser.uid}`).then(fresh => {
+          if (fresh && fresh.id) {
+            updateCurrentUserState(fresh);
+          }
+        }).catch(() => { });
+      }
     });
 
     getAllRegisteredUsers(currentUser.companyId).then(usersList => {
       const deptUsers = usersList.filter(u => u.department === currentUser.department && u.uid !== currentUser.uid && u.role !== "admin");
       setTeamMembers(deptUsers);
-      
+
       const todayDate = new Date();
       const tomorrowDate = new Date();
       tomorrowDate.setDate(tomorrowDate.getDate() + 1);
@@ -463,7 +547,30 @@ export default function UserDashboard() {
     });
 
     const unsubscribePayroll = subscribeToCompanyPayroll(currentUser.companyId, null, null, (list) => {
-      setMyPayslips(list.filter(p => p.employeeId === currentUser.uid));
+      const localList = list.filter(p => p.employeeId === currentUser.uid);
+      fetchMyEmployeePayslips().then(globalList => {
+        if (Array.isArray(globalList) && globalList.length > 0) {
+          const mapped = globalList.map(g => ({
+            ...g,
+            id: g.id,
+            employeeId: g.user_id,
+            month: g.period_start ? new Date(g.period_start).toLocaleString('default', { month: 'long' }) : 'Global',
+            year: g.period_start ? new Date(g.period_start).getFullYear() : 2026,
+            grossSalary: parseFloat(g.gross_salary),
+            netSalary: parseFloat(g.net_salary),
+            basicSalary: parseFloat(g.basic_salary),
+            allowances: parseFloat(g.allowances),
+            totalDeductions: parseFloat(g.statutory_deductions) + parseFloat(g.other_deductions),
+            currency: g.currency,
+            isGlobal: true
+          }));
+          setMyPayslips([...localList, ...mapped]);
+        } else {
+          setMyPayslips(localList);
+        }
+      }).catch(() => {
+        setMyPayslips(localList);
+      });
     });
 
     return () => {
@@ -480,7 +587,7 @@ export default function UserDashboard() {
   // Handle countdown timer when user is on break
   useEffect(() => {
     const activeBreak = todayLog?.breaks?.find(b => !b.end && !b.resumeTime);
-    if (todayLog && (todayLog.status === "on-break" || activeBreak)) {
+    if (!isCheckedOut && todayLog && (todayLog.status === "on-break" || activeBreak)) {
       const bType = activeBreak?.breakType || activeBreak?.type || "short";
       let totalSeconds = 1800; // default 30 min
       if (bType === "bio") totalSeconds = 900; // 15 min
@@ -490,8 +597,8 @@ export default function UserDashboard() {
       setBreakTotalSeconds(totalSeconds);
 
       const startTime = activeBreak ? new Date(activeBreak.start || activeBreak.startTime).getTime() : Date.now();
-      const endTime = todayLog.currentBreakTimerEnd 
-        ? new Date(todayLog.currentBreakTimerEnd).getTime() 
+      const endTime = todayLog.currentBreakTimerEnd
+        ? new Date(todayLog.currentBreakTimerEnd).getTime()
         : (startTime + totalSeconds * 1000);
 
       const updateTimer = () => {
@@ -524,7 +631,7 @@ export default function UserDashboard() {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [todayLog]);
+  }, [todayLog, isCheckedOut]);
 
   const refreshLocation = () => {
     setFetchingGps(true);
@@ -704,6 +811,13 @@ export default function UserDashboard() {
     setShowCheckoutConfirm(true);
   };
 
+  useEffect(() => {
+    const action = searchParams.get("action");
+    if (action === "checkout" && isCheckedIn) {
+      handleCheckOut();
+    }
+  }, [searchParams, isCheckedIn]);
+
   const confirmCheckOut = async () => {
     setShowCheckoutConfirm(false);
     setActionLoading(true);
@@ -765,10 +879,11 @@ export default function UserDashboard() {
         }
         showToast("Biometric verification verified! Checked in successfully.", "success");
       } else {
-        const res = await checkOut(currentUser.uid, biometricModal.location, verifyRes.verificationSessionToken);
+        const res = await checkOut(currentUser, biometricModal.location, verifyRes.verificationSessionToken);
         if (res) {
           setTodayLog(res);
         }
+        setUserTasks(prev => (prev || []).map(t => ({ ...t, timerStartedAt: null })));
         showToast("Biometric verification verified! Checked out successfully.", "success");
       }
 
@@ -847,28 +962,20 @@ export default function UserDashboard() {
     const todayString = getLocalDateString();
     const tomorrowString = getTomorrowDateString();
 
-    const startD = new Date(startDate);
-    startD.setHours(0, 0, 0, 0);
-    const endD = new Date(finalEndDate);
-    endD.setHours(0, 0, 0, 0);
-
-    const todayDateObj = new Date(todayString);
-    todayDateObj.setHours(0, 0, 0, 0);
-
-    const tomorrowDateObj = new Date(tomorrowString);
-    tomorrowDateObj.setHours(0, 0, 0, 0);
+    const cleanStart = getCleanDateOnly(startDate);
+    const cleanEnd = getCleanDateOnly(finalEndDate) || cleanStart;
 
     // Validate standard leaves vs emergency leaves start date limits
     if (!isEmergency) {
-      if (startDate === todayString || startD < tomorrowDateObj) {
+      if (cleanStart === todayString || cleanStart < tomorrowString) {
         return showToast("Standard leave requests must start from tomorrow. Choose Emergency Leave to apply for today.", "warning");
       }
     } else {
       // Validate emergency leaves applied for today must be before shift start
-      if (startDate === todayString) {
-        if (currentUser.shiftStart) {
+      if (cleanStart === todayString) {
+        if (currentUser?.shiftStart) {
           const now = new Date();
-          const [shiftH, shiftM] = currentUser.shiftStart.split(":").map(Number);
+          const [shiftH, shiftM] = String(currentUser.shiftStart).split(":").map(Number);
           const shiftStartToday = new Date();
           shiftStartToday.setHours(shiftH, shiftM, 0, 0);
 
@@ -877,17 +984,31 @@ export default function UserDashboard() {
             return showToast(`Emergency leave for today must be applied before your shift starts at ${formattedShiftTime}.`, "warning");
           }
         }
-      } else if (startD < todayDateObj) {
+      } else if (cleanStart < todayString) {
         return showToast("Emergency leave cannot start in the past.", "warning");
       }
     }
 
-    if (endD < startD) {
+    if (cleanEnd < cleanStart) {
       return showToast("End Date cannot be before Start Date.", "warning");
     }
 
-    const diffTime = Math.abs(endD - startD);
-    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24)) + 1;
+    // 1 & 2 & 3. Before calculating leave duration, check employee's existing leave requests (Pending and Approved)
+    const hasOverlap = myLeaveRequests.some(leave => {
+      const st = String(leave.status || "").toLowerCase();
+      if (st !== "pending" && st !== "approved") return false;
+      const exStart = getCleanDateOnly(leave.startDate || leave.start_date);
+      const exEnd = getCleanDateOnly(leave.endDate || leave.end_date) || exStart;
+      if (!exStart) return false;
+      return hasDateOverlap(cleanStart, cleanEnd, exStart, exEnd);
+    });
+
+    if (hasOverlap || isLeaveOverlapping) {
+      return showToast("You already have a leave request for some of these dates. Please select a different date range.", "error");
+    }
+
+    // 5. If there is no overlap, calculate the leave duration correctly
+    const diffDays = calculateLeaveDuration(cleanStart, cleanEnd);
     const durationStr = `${diffDays} Day${diffDays > 1 ? "s" : ""}`;
 
     setActionLoading(true);
@@ -898,8 +1019,8 @@ export default function UserDashboard() {
         currentUser.department || "Engineering",
         leaveType,
         durationStr,
-        startDate,
-        finalEndDate,
+        cleanStart,
+        cleanEnd,
         leaveReason,
         null,
         isEmergency,
@@ -907,6 +1028,11 @@ export default function UserDashboard() {
       );
       if (createdLeave) {
         setMyLeaveRequests(prev => [createdLeave, ...prev.filter(r => r.id !== createdLeave.id)]);
+        if (currentUser?.uid && typeof updateCurrentUserState === "function") {
+          apiFetch(`/users/${currentUser.uid}`).then(fresh => {
+            if (fresh && fresh.id) updateCurrentUserState(fresh);
+          }).catch(() => { });
+        }
       }
       showToast("Leave request submitted successfully.", "success");
       setLeaveType("Annual Leave");
@@ -935,9 +1061,9 @@ export default function UserDashboard() {
   const timerPercentage = breakTotalSeconds > 0 ? (timeLeft / breakTotalSeconds) * 100 : 0;
 
   const getShiftDurationMinutes = () => {
-    if (!currentUser.shiftStart || !currentUser.shiftEnd) return 540; // 9 hours
-    const [startH, startM] = currentUser.shiftStart.split(":").map(Number);
-    const [endH, endM] = currentUser.shiftEnd.split(":").map(Number);
+    if (!currentUser?.shiftStart || !currentUser?.shiftEnd) return 540; // 9 hours
+    const [startH, startM] = String(currentUser.shiftStart).split(":").map(Number);
+    const [endH, endM] = String(currentUser.shiftEnd).split(":").map(Number);
     let startMin = startH * 60 + startM;
     let endMin = endH * 60 + endM;
     if (endMin < startMin) endMin += 1440;
@@ -945,29 +1071,15 @@ export default function UserDashboard() {
   };
 
   const getShiftProgress = () => {
-    if (!todayLog || (!todayLog.checkInTime && !todayLog.lastCheckInTime)) return 0;
+    if (!todayLog || (!todayLog.checkInTime && !todayLog.lastCheckInTime && !todayLog.check_in)) return 0;
     const targetMin = getShiftDurationMinutes();
-    if (todayLog.status === "checked-out" && todayLog.totalWorkingMinutes !== undefined) {
-      return Math.min(100, Math.round((todayLog.totalWorkingMinutes / targetMin) * 100));
-    }
-
     const elapsedMs = getElapsedWorkingMs();
     const elapsedMinutes = elapsedMs / 60000;
     return Math.min(100, Math.round((elapsedMinutes / targetMin) * 100));
   };
 
   const getActiveHoursText = () => {
-    const formatTime = (minutes) => {
-      const h = Math.floor(minutes / 60);
-      const m = Math.floor(minutes % 60);
-      const s = Math.floor((minutes * 60) % 60);
-      return `${h.toString().padStart(2, '0')}:${m.toString().padStart(2, '0')}:${s.toString().padStart(2, '0')}`;
-    };
-
-    if (!todayLog || (!todayLog.checkInTime && !todayLog.lastCheckInTime)) return "00:00:00";
-    if (todayLog.status === "checked-out" && todayLog.totalWorkingMinutes !== undefined) {
-      return formatTime(todayLog.totalWorkingMinutes);
-    }
+    if (!todayLog || (!todayLog.checkInTime && !todayLog.lastCheckInTime && !todayLog.check_in)) return "00:00:00";
     const elapsedMs = getElapsedWorkingMs();
     return formatDuration(elapsedMs);
   };
@@ -990,10 +1102,30 @@ export default function UserDashboard() {
       const log = userLogs.find(l => l.date === targetDateStr);
       let hrs = 0;
       if (log) {
-        if (targetDateStr === todayStr && log.status !== "checked-out") {
+        if (targetDateStr === todayStr && !isCheckedOut) {
           hrs = getElapsedWorkingMs() / (1000 * 60 * 60);
         } else {
-          hrs = (log.totalWorkingMinutes || 0) / 60;
+          let logMins = (typeof log.totalWorkingMinutes === "number" && log.totalWorkingMinutes >= 0)
+            ? log.totalWorkingMinutes
+            : (typeof log.duration_minutes === "number" && log.duration_minutes >= 0)
+              ? log.duration_minutes
+              : (typeof log.durationMinutes === "number" && log.durationMinutes >= 0)
+                ? log.durationMinutes
+                : (log.totalHours && !isNaN(parseFloat(log.totalHours)) ? parseFloat(log.totalHours) * 60 : 0);
+          if (logMins >= 1440) {
+            const inTime = log.checkInTime || log.check_in;
+            const outTime = log.checkOutTime || log.check_out;
+            if (inTime && outTime) {
+              const inDate = new Date(inTime);
+              const outDate = new Date(outTime);
+              if (!isNaN(inDate.getTime()) && !isNaN(outDate.getTime())) {
+                const inMinsOfDay = inDate.getHours() * 60 + inDate.getMinutes();
+                const outMinsOfDay = outDate.getHours() * 60 + outDate.getMinutes();
+                logMins = outMinsOfDay >= inMinsOfDay ? (outMinsOfDay - inMinsOfDay) : (1440 - inMinsOfDay + outMinsOfDay);
+              }
+            }
+          }
+          hrs = Math.min(24, (logMins || 0) / 60);
         }
       }
       return {
@@ -1008,13 +1140,18 @@ export default function UserDashboard() {
     const list = [];
 
     if (todayLog) {
-      if (todayLog.checkOutTime) {
+      if (todayLog.checkOutTime || todayLog.check_out) {
+        const tMins = (typeof todayLog.totalWorkingMinutes === "number" && todayLog.totalWorkingMinutes > 0)
+          ? todayLog.totalWorkingMinutes
+          : (typeof todayLog.duration_minutes === "number" && todayLog.duration_minutes > 0)
+            ? todayLog.duration_minutes
+            : Math.floor(getElapsedWorkingMs() / 60000);
         list.push({
           type: "out",
           title: "Checked Out",
-          time: new Date(todayLog.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          time: new Date(todayLog.checkOutTime || todayLog.check_out).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           dateText: "Today",
-          desc: `Total: ${((todayLog.totalWorkingMinutes || 0) / 60).toFixed(2)} hrs`
+          desc: `Total: ${(tMins / 60).toFixed(2)} hrs`
         });
       }
 
@@ -1055,16 +1192,25 @@ export default function UserDashboard() {
       }
     }
 
-    const historyLogs = userLogs.filter(l => l.date !== new Date().toISOString().split("T")[0]).slice(0, 3);
+    const todayDateStr = getLocalDateString();
+    const historyLogs = userLogs.filter(l => l.date !== todayDateStr).slice(0, 3);
     historyLogs.forEach(hLog => {
-      const dateText = new Date(hLog.date).toLocaleDateString([], { month: 'short', day: 'numeric' });
+      const safeHDate = hLog.date ? String(hLog.date).replace(/-/g, "/") : "";
+      const dateText = safeHDate && !isNaN(new Date(safeHDate).getTime())
+        ? new Date(safeHDate).toLocaleDateString([], { month: 'short', day: 'numeric' })
+        : (hLog.date || "Past");
       if (hLog.checkOutTime || hLog.check_out) {
+        const hMins = (typeof hLog.totalWorkingMinutes === "number" && hLog.totalWorkingMinutes > 0)
+          ? hLog.totalWorkingMinutes
+          : (typeof hLog.duration_minutes === "number" && hLog.duration_minutes > 0)
+            ? hLog.duration_minutes
+            : (hLog.totalHours ? Math.round(parseFloat(hLog.totalHours) * 60) : 0);
         list.push({
           type: "out",
           title: "Checked Out",
           time: new Date(hLog.checkOutTime || hLog.check_out).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           dateText: dateText,
-          desc: `Total: ${((hLog.totalWorkingMinutes || 0) / 60).toFixed(2)} hrs`
+          desc: `Total: ${(hMins / 60).toFixed(2)} hrs`
         });
       }
       if (hLog.checkInTime || hLog.check_in) {
@@ -1127,20 +1273,28 @@ export default function UserDashboard() {
   const recentActivities = getRecentActivitiesList();
 
   if (loading) {
-    
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+    const handleDownloadPayslip = () => {
+      const element = document.getElementById('payslip-content');
+      const opt = {
+        margin: 0.5,
+        filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { scale: 2 },
+        jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+      };
+      html2pdf().set(opt).from(element).save();
+    };
+
+    if (!currentUser) {
+      return (
+        <div className="flex items-center justify-center min-h-[400px]">
+          <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+        </div>
+      );
+    }
+
+    return (
       <div className="space-y-5 sm:space-y-8 w-full max-w-[1400px] mx-auto text-left animate-fade-in">
         {/* Welcome Panel Skeleton */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -1181,20 +1335,28 @@ export default function UserDashboard() {
   }
 
   if (activeTab === "payslips") {
-    
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+    const handleDownloadPayslip = () => {
+      const element = document.getElementById('payslip-content');
+      const opt = {
+        margin: 0.5,
+        filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { scale: 2 },
+        jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+      };
+      html2pdf().set(opt).from(element).save();
+    };
+
+    if (!currentUser) {
+      return (
+        <div className="flex items-center justify-center min-h-[400px]">
+          <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+        </div>
+      );
+    }
+
+    return (
       <div className="space-y-6 w-full max-w-[1400px] mx-auto text-left animate-fade-in">
         {/* Breadcrumb & Header */}
         <div className="mb-6">
@@ -1220,7 +1382,7 @@ export default function UserDashboard() {
                 const special = gross - basic - hra;
                 const pf = basic * 0.12;
                 const esi = gross <= 21000 ? gross * 0.0075 : 0;
-                
+
                 const getPTDeduction = (g) => {
                   if (g <= 21000) return 0;
                   if (g <= 30000) return Math.round((180 / 6) * 100) / 100;
@@ -1238,20 +1400,7 @@ export default function UserDashboard() {
 
               const calc = calculatePayroll(payslip.grossSalary || 0);
 
-              
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
-
-  return (
+              return (
                 <div key={idx} className="bg-bg-card border border-border-card rounded-[24px] p-6 shadow-sm flex flex-col group hover:shadow-md transition-shadow relative overflow-hidden text-left">
                   <div className="flex justify-between items-start mb-6 z-10">
                     <div className="flex items-center gap-3">
@@ -1264,13 +1413,13 @@ export default function UserDashboard() {
                       </div>
                     </div>
                   </div>
-                  
+
                   <div className="space-y-4 flex-grow z-10">
                     <div>
                       <span className="text-[10px] font-bold text-text-mut uppercase tracking-wider block mb-1">Net Payable</span>
                       <span className="text-2xl font-extrabold text-emerald-500 flex items-center gap-1"><IndianRupee size={20} /> {(payslip.net !== undefined ? payslip.net : calc.net).toLocaleString('en-IN')}</span>
                     </div>
-                    
+
                     <div className="grid grid-cols-2 gap-4 border-t border-border-card pt-4 mt-4">
                       <div>
                         <span className="text-[10px] font-bold text-text-mut uppercase tracking-wider block mb-1">Gross Salary</span>
@@ -1284,9 +1433,14 @@ export default function UserDashboard() {
                   </div>
 
                   <div className="pt-6 mt-6 border-t border-border-card z-10">
-                    <button 
+                    <button
                       onClick={() => {
-                        setSelectedPayslip({ ...calc, ...payslip });
+                        setSelectedPayslip({
+                          ...calc,
+                          ...payslip,
+                          gross: payslip.grossSalary || payslip.gross || calc.gross,
+                          net: payslip.netSalary || payslip.net || calc.net
+                        });
                         setShowPayslipModal(true);
                       }}
                       className="w-full flex items-center justify-center gap-2 py-2.5 bg-bg-base hover:bg-brand-primary/10 text-brand-primary font-bold text-xs rounded-[12px] transition-colors"
@@ -1330,11 +1484,11 @@ export default function UserDashboard() {
                 <div className="text-center mb-4 -mt-4">
                   {companyAddress && <p className="text-[11px] font-bold text-black mt-1 whitespace-pre-wrap">{companyAddress}</p>}
                 </div>
-                
+
                 <div className="text-center mb-2 mt-4">
                   <h2 className="text-xl font-extrabold text-black tracking-wider uppercase">PAYSLIP</h2>
                 </div>
-                
+
                 <div className="border-t-[3px] border-black w-full my-2"></div>
 
                 <div className="text-center mb-2 mt-2">
@@ -1342,7 +1496,7 @@ export default function UserDashboard() {
                 </div>
 
                 <div className="border-t-[3px] border-black w-full mb-4"></div>
-                
+
                 {/* Employee Info Grid */}
                 <div className="grid grid-cols-2 gap-x-8 gap-y-1 text-[10px] font-normal text-black mb-4">
                   {/* Left Column */}
@@ -1380,68 +1534,40 @@ export default function UserDashboard() {
                   <div className="col-span-3 pl-4">Deductions</div>
                   <div className="col-span-1 text-right">Amount</div>
                 </div>
-                
+
                 <div className="border-t-[3px] border-black w-full mb-3"></div>
 
                 <div className="grid grid-cols-12 gap-y-1 gap-x-2 text-[10px] text-black pb-4 font-normal">
                   {/* Row 1 */}
-                  <div className="col-span-4">Basic</div>
-                  <div className="col-span-2 text-right">{(selectedPayslip.basic || 0).toFixed(2)}</div>
+                  <div className="col-span-4">Basic Pay ({selectedPayslip.basicPercentageSnapshot || selectedPayslip.basicPercentage || companyPayrollSettings?.basicPercentage || 50}%)</div>
+                  <div className="col-span-2 text-right">{(selectedPayslip.basicPay || selectedPayslip.basic || 0).toFixed(2)}</div>
                   <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4">Provident Fund</div>
+                  <div className="col-span-3 pl-4">Provident Fund (12%)</div>
                   <div className="col-span-1 text-right">{(selectedPayslip.pf || 0).toFixed(2)}</div>
 
                   {/* Row 2 */}
-                  <div className="col-span-4">House Rent Allowance</div>
-                  <div className="col-span-2 text-right">{(selectedPayslip.hra || 0).toFixed(2)}</div>
+                  <div className="col-span-4">Other Allowance ({selectedPayslip.otherAllowancePercentageSnapshot || selectedPayslip.otherAllowancePercentage || companyPayrollSettings?.otherAllowancePercentage || 30}%)</div>
+                  <div className="col-span-2 text-right">{((selectedPayslip.otherAllowance !== undefined ? selectedPayslip.otherAllowance : selectedPayslip.special) || 0).toFixed(2)}</div>
                   <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4">Loss of Pay</div>
-                  <div className="col-span-1 text-right">{(selectedPayslip.lopAmount || 0).toFixed(2)}</div>
+                  <div className="col-span-3 pl-4">Employee ESI (0.75%)</div>
+                  <div className="col-span-1 text-right">{(selectedPayslip.esi || 0).toFixed(2)}</div>
 
                   {/* Row 3 */}
-                  <div className="col-span-4">Conveyance</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4">Professional Tax</div>
-                  <div className="col-span-1 text-right">{(selectedPayslip.pt || 0).toFixed(2)}</div>
-
-                  {/* Row 4 */}
-                  <div className="col-span-4">Special Allowance</div>
-                  <div className="col-span-2 text-right">{(selectedPayslip.special || 0).toFixed(2)}</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4">{(selectedPayslip.esi || 0) > 0 ? 'ESI' : ''}</div>
-                  <div className="col-span-1 text-right">{(selectedPayslip.esi || 0) > 0 ? selectedPayslip.esi.toFixed(2) : ''}</div>
-
-                  {/* Row 5 */}
-                  <div className="col-span-4">Basic (Prorated)</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4">{(selectedPayslip.tds || 0) > 0 ? 'TDS' : ''}</div>
-                  <div className="col-span-1 text-right">{(selectedPayslip.tds || 0) > 0 ? selectedPayslip.tds.toFixed(2) : ''}</div>
-
-                  {/* Row 6 */}
-                  <div className="col-span-4">HRA (Prorated)</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4"></div>
-                  <div className="col-span-1 text-right"></div>
-
-                  {/* Row 7 */}
-                  <div className="col-span-4">Other Allowance</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-2 text-right">0.00</div>
-                  <div className="col-span-3 pl-4"></div>
-                  <div className="col-span-1 text-right"></div>
+                  <div className="col-span-4"></div>
+                  <div className="col-span-2 text-right"></div>
+                  <div className="col-span-2 text-right"></div>
+                  <div className="col-span-3 pl-4">Loss of Pay</div>
+                  <div className="col-span-1 text-right">{(selectedPayslip.lopAmount || 0).toFixed(2)}</div>
                 </div>
-                
+
                 <div className="border-t-[3px] border-black w-full my-1"></div>
-                
+
                 <div className="grid grid-cols-12 gap-2 text-[10px] font-extrabold text-black py-1">
                   <div className="col-span-4">Gross Earning</div>
                   <div className="col-span-2 text-right">{(selectedPayslip.grossSalary || 0).toFixed(2)}</div>
                   <div className="col-span-2 text-right">0.00</div>
                   <div className="col-span-3 pl-4">Gross Deduction</div>
-                  <div className="col-span-1 text-right">{(selectedPayslip.pf + selectedPayslip.pt + selectedPayslip.esi + selectedPayslip.tds + (selectedPayslip.lopAmount || 0)).toFixed(2)}</div>
+                  <div className="col-span-1 text-right">{(((selectedPayslip.otherAllowance !== undefined ? selectedPayslip.otherAllowance : selectedPayslip.special) || 0) + (selectedPayslip.pf || 0) + (selectedPayslip.esi || 0) + (selectedPayslip.lopAmount || 0)).toFixed(2)}</div>
                 </div>
 
                 <div className="border-t-[3px] border-black w-full my-1"></div>
@@ -1450,15 +1576,15 @@ export default function UserDashboard() {
                   <div className="col-span-4">Net Amount</div>
                   <div className="col-span-2 text-right">{(selectedPayslip.net || 0).toFixed(2)}</div>
                 </div>
-                
+
                 <div className="text-[10px] text-black mb-4 font-normal">
                   Net Amount in words: ( {numberToWords(selectedPayslip.net || 0).toUpperCase()} ONLY )
                 </div>
-                
+
                 <div className="text-[10px] font-extrabold text-black mb-12">
                   Disclaimer: This is a system generated payslip, does not require any signature.
                 </div>
-                
+
                 {/* Footer Logo */}
                 <div className="mt-12 flex justify-center items-center gap-2 pb-2">
                   <span className="text-[11px] font-extrabold text-black">Powered by</span>
@@ -1468,18 +1594,18 @@ export default function UserDashboard() {
               </div>
               <div className="px-6 py-4 border-t border-border-card flex justify-end gap-3 bg-bg-base/30 mt-auto flex-shrink-0">
                 <button onClick={() => setShowPayslipModal(false)} className="px-5 py-2.5 rounded-[12px] text-xs font-bold text-text-sec hover:bg-bg-base transition-colors border border-transparent hover:border-border-card">Close</button>
-                <button 
+                <button
                   onClick={() => {
-                                        const element = document.getElementById('payslip-content');
+                    const element = document.getElementById('payslip-content');
                     const opt = {
-                      margin:       0,
-                      filename:     `Payslip_${selectedPayslip.month}_${selectedPayslip.year}.pdf`,
-                      image:        { type: 'jpeg', quality: 0.98 },
-                      html2canvas:  { scale: 2, useCORS: true },
-                      jsPDF:        { unit: 'in', format: 'a4', orientation: 'portrait' }
+                      margin: 0,
+                      filename: `Payslip_${selectedPayslip.month}_${selectedPayslip.year}.pdf`,
+                      image: { type: 'jpeg', quality: 0.98 },
+                      html2canvas: { scale: 2, useCORS: true },
+                      jsPDF: { unit: 'in', format: 'a4', orientation: 'portrait' }
                     };
-                    html2pdf().set(opt).from(element).save(); 
-                  }} 
+                    html2pdf().set(opt).from(element).save();
+                  }}
                   className="px-6 py-2.5 flex items-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white rounded-[12px] text-xs font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95 cursor-pointer"
                 >
                   <Download size={14} /> Download PDF
@@ -1494,20 +1620,28 @@ export default function UserDashboard() {
   }
 
   if (activeTab === "assets") {
-    
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+    const handleDownloadPayslip = () => {
+      const element = document.getElementById('payslip-content');
+      const opt = {
+        margin: 0.5,
+        filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { scale: 2 },
+        jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+      };
+      html2pdf().set(opt).from(element).save();
+    };
+
+    if (!currentUser) {
+      return (
+        <div className="flex items-center justify-center min-h-[400px]">
+          <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+        </div>
+      );
+    }
+
+    return (
       <div className="space-y-6 w-full max-w-[1400px] mx-auto text-left animate-fade-in">
         {/* Breadcrumb & Header */}
         <div className="mb-6">
@@ -1538,20 +1672,28 @@ export default function UserDashboard() {
                 statusColor = "bg-amber-500/10 text-amber-500 border border-amber-500/20";
               }
 
-              
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+              const handleDownloadPayslip = () => {
+                const element = document.getElementById('payslip-content');
+                const opt = {
+                  margin: 0.5,
+                  filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+                  image: { type: 'jpeg', quality: 0.98 },
+                  html2canvas: { scale: 2 },
+                  jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+                };
+                html2pdf().set(opt).from(element).save();
+              };
+
+              if (!currentUser) {
+                return (
+                  <div className="flex items-center justify-center min-h-[400px]">
+                    <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+                  </div>
+                );
+              }
+
+              return (
                 <div key={asset.id} className="bg-bg-card border border-border-card rounded-[24px] p-6 shadow-sm flex flex-col justify-between hover:shadow-md transition-shadow relative overflow-hidden">
                   <div className="flex justify-between items-start gap-4 mb-4">
                     <div>
@@ -1600,20 +1742,28 @@ export default function UserDashboard() {
     const paginatedLeaveRequests = myLeaveRequests.slice(leavesStartIndex, leavesStartIndex + 10);
     const leavesTotalPages = Math.ceil(myLeaveRequests.length / 10) || 1;
 
-    
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+    const handleDownloadPayslip = () => {
+      const element = document.getElementById('payslip-content');
+      const opt = {
+        margin: 0.5,
+        filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+        image: { type: 'jpeg', quality: 0.98 },
+        html2canvas: { scale: 2 },
+        jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+      };
+      html2pdf().set(opt).from(element).save();
+    };
+
+    if (!currentUser) {
+      return (
+        <div className="flex items-center justify-center min-h-[400px]">
+          <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+        </div>
+      );
+    }
+
+    return (
       <div className="space-y-6 w-full max-w-[1400px] mx-auto text-left">
         {/* Breadcrumb & Header */}
         <div className="mb-6">
@@ -1689,12 +1839,14 @@ export default function UserDashboard() {
 
                 {/* Custom Date Range Picker */}
                 <div className="mb-6">
-                  <CustomDateRangePicker 
+                  <CustomDateRangePicker
                     startDate={startDate}
                     endDate={endDate}
                     setStartDate={setStartDate}
                     setEndDate={setEndDate}
                     minDate={isEmergency ? todayStr : tomorrowStr}
+                    existingLeaves={myLeaveRequests}
+                    onOverlapChange={setIsLeaveOverlapping}
                   />
                 </div>
 
@@ -1726,6 +1878,12 @@ export default function UserDashboard() {
                 </div>
 
                 {/* Submit Buttons */}
+                {isLeaveOverlapping && (
+                  <div className="p-3 bg-red-500/10 border border-red-500/30 rounded-[12px] text-red-500 dark:text-red-400 text-xs font-bold flex items-center gap-2 mb-2 text-left">
+                    <AlertCircle size={16} className="flex-shrink-0" />
+                    <span>You already have a leave request for some of these dates. Please select a different date range.</span>
+                  </div>
+                )}
                 <div className="flex justify-end gap-3 border-t border-border-card pt-4">
                   <button
                     type="button"
@@ -1734,6 +1892,7 @@ export default function UserDashboard() {
                       setStartDate("");
                       setEndDate("");
                       setLeaveReason("");
+                      setIsLeaveOverlapping(false);
                       navigate("/dashboard");
                     }}
                     className="py-2.5 px-6 border border-border-card rounded-[12px] bg-bg-card hover:bg-bg-base text-text-sec text-xs font-bold transition-all cursor-pointer"
@@ -1743,8 +1902,12 @@ export default function UserDashboard() {
                   </button>
                   <button
                     type="submit"
-                    className="py-2.5 px-6 bg-brand-primary text-white text-xs font-bold rounded-[12px] hover:bg-brand-hover transition-colors cursor-pointer"
-                    disabled={actionLoading}
+                    className={`py-2.5 px-6 text-white text-xs font-bold rounded-[12px] transition-colors ${isLeaveOverlapping
+                      ? "bg-slate-400 cursor-not-allowed opacity-60"
+                      : "bg-brand-primary hover:bg-brand-hover cursor-pointer"
+                      }`}
+                    disabled={actionLoading || isLeaveOverlapping}
+                    title={isLeaveOverlapping ? "You already have a leave request for some of these dates. Please select a different date range." : ""}
                   >
                     {actionLoading ? "Submitting..." : "Submit Request"}
                   </button>
@@ -1779,23 +1942,31 @@ export default function UserDashboard() {
                           statusColor = "bg-red-500/10 text-red-500";
                         }
 
-                        const startF = req.startDate ? new Date(req.startDate).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
-                        const endF = req.endDate ? new Date(req.endDate).toLocaleDateString([], { month: "short", day: "numeric" }) : "";
+                        const startF = req.startDate ? formatDisplayDate(req.startDate) : "";
+                        const endF = req.endDate ? formatDisplayDate(req.endDate) : "";
 
-                        
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+                        const handleDownloadPayslip = () => {
+                          const element = document.getElementById('payslip-content');
+                          const opt = {
+                            margin: 0.5,
+                            filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+                            image: { type: 'jpeg', quality: 0.98 },
+                            html2canvas: { scale: 2 },
+                            jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+                          };
+                          html2pdf().set(opt).from(element).save();
+                        };
+
+                        if (!currentUser) {
+                          return (
+                            <div className="flex items-center justify-center min-h-[400px]">
+                              <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+                            </div>
+                          );
+                        }
+
+                        return (
                           <tr key={req.id} className="hover:bg-bg-base/30">
                             <td className="py-3.5 pr-4 text-text-main font-bold">
                               <div className="flex items-center gap-1.5">
@@ -1845,28 +2016,35 @@ export default function UserDashboard() {
                         }
                         return null;
                       }
-                      
-  const handleDownloadPayslip = () => {
-    const element = document.getElementById('payslip-content');
-    const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
-    };
-    html2pdf().set(opt).from(element).save();
-  };
 
-  return (
+                      const handleDownloadPayslip = () => {
+                        const element = document.getElementById('payslip-content');
+                        const opt = {
+                          margin: 0.5,
+                          filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+                          image: { type: 'jpeg', quality: 0.98 },
+                          html2canvas: { scale: 2 },
+                          jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
+                        };
+                        html2pdf().set(opt).from(element).save();
+                      };
+
+                      if (!currentUser) {
+                        return (
+                          <div className="flex items-center justify-center min-h-[400px]">
+                            <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+                          </div>
+                        );
+                      }
+
+                      return (
                         <button
                           key={p}
                           onClick={() => setLeavesPage(p)}
-                          className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${
-                            leavesPage === p
-                              ? "bg-brand-primary border-brand-primary text-white"
-                              : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
-                          }`}
+                          className={`w-8 h-8 rounded-[8px] border transition-all cursor-pointer font-bold ${leavesPage === p
+                            ? "bg-brand-primary border-brand-primary text-white"
+                            : "border-border-card bg-bg-card text-text-sec hover:bg-bg-base"
+                            }`}
                         >
                           {p}
                         </button>
@@ -1894,80 +2072,141 @@ export default function UserDashboard() {
                 <h3 className="font-extrabold text-lg text-white mt-0.5">Leave Balances</h3>
               </div>
 
-              <div className="p-6 space-y-4">
-                {/* Annual Leave circular progress */}
-                <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-10 h-10 rounded-[12px] bg-brand-primary/10 text-brand-primary flex items-center justify-center flex-shrink-0">
-                      <Umbrella size={20} />
-                    </div>
-                    <div className="text-left">
-                      <span className="text-[10px] font-bold text-text-mut uppercase block">Annual Leave</span>
-                      <div className="flex items-baseline gap-1 mt-0.5">
-                        <span className="text-xl font-black text-text-main">{currentUser.annualLeaves !== undefined ? currentUser.annualLeaves : 25}</span>
-                        <span className="text-[10px] font-semibold text-text-sec">days</span>
-                      </div>
-                    </div>
-                  </div>
-                  {/* Circular progress SVG */}
-                  <div className="w-10 h-10 relative flex items-center justify-center">
-                    <svg className="w-full h-full transform -rotate-90">
-                      <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
-                      <circle cx="20" cy="20" r="16" className="text-brand-primary" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - ((currentUser.annualLeaves !== undefined ? currentUser.annualLeaves : 25) / 25.0) * 100} strokeLinecap="round" stroke="currentColor" />
-                    </svg>
-                  </div>
-                </div>
+              {(() => {
+                const annualLeavesTaken = myLeaveRequests
+                  .filter(r => r.status === "approved" && (r.leaveType || r.leave_type || "").toLowerCase().includes("annual"))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
 
-                {/* Sick Leave circular progress */}
-                <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-10 h-10 rounded-[12px] bg-brand-danger/10 text-brand-danger flex items-center justify-center flex-shrink-0">
-                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
-                      </svg>
-                    </div>
-                    <div className="text-left">
-                      <span className="text-[10px] font-bold text-text-mut uppercase block">Sick Leave</span>
-                      <div className="flex items-baseline gap-1 mt-0.5">
-                        <span className="text-xl font-black text-text-main">{currentUser.sickLeaves !== undefined ? currentUser.sickLeaves : 10}</span>
-                        <span className="text-[10px] font-semibold text-text-sec">days</span>
-                      </div>
-                    </div>
-                  </div>
-                  {/* Circular progress SVG */}
-                  <div className="w-10 h-10 relative flex items-center justify-center">
-                    <svg className="w-full h-full transform -rotate-90">
-                      <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
-                      <circle cx="20" cy="20" r="16" className="text-brand-danger" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - ((currentUser.sickLeaves !== undefined ? currentUser.sickLeaves : 10) / 10.0) * 100} strokeLinecap="round" stroke="currentColor" />
-                    </svg>
-                  </div>
-                </div>
+                const pendingAnnualDays = myLeaveRequests
+                  .filter(r => r.status === "pending" && (r.leaveType || r.leave_type || "").toLowerCase().includes("annual"))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
 
-                {/* Casual Leave circular progress */}
-                <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
-                  <div className="flex items-center gap-3.5">
-                    <div className="w-10 h-10 rounded-[12px] bg-brand-success/10 text-brand-success flex items-center justify-center flex-shrink-0">
-                      <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                      </svg>
+                const rawAnnualQuota = currentUser?.annualLeaves !== undefined
+                  ? Number(currentUser.annualLeaves)
+                  : (currentUser?.casual_leave_quota !== undefined ? Number(currentUser.casual_leave_quota) : Math.max(0, 25 - annualLeavesTaken));
+
+                const availableAnnualDays = Math.max(0, rawAnnualQuota - pendingAnnualDays);
+
+                const sickLeavesTaken = myLeaveRequests
+                  .filter(r => r.status === "approved" && (r.leaveType || r.leave_type || "").toLowerCase().includes("sick"))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
+
+                const pendingSickDays = myLeaveRequests
+                  .filter(r => r.status === "pending" && (r.leaveType || r.leave_type || "").toLowerCase().includes("sick"))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
+
+                const rawSickQuota = currentUser?.sickLeaves !== undefined
+                  ? Number(currentUser.sickLeaves)
+                  : (currentUser?.sick_leave_quota !== undefined ? Number(currentUser.sick_leave_quota) : Math.max(0, 10 - sickLeavesTaken));
+
+                const availableSickDays = Math.max(0, rawSickQuota - pendingSickDays);
+
+                const casualLeavesTaken = myLeaveRequests
+                  .filter(r => r.status === "approved" && ((r.leaveType || r.leave_type || "").toLowerCase().includes("casual") || (r.leaveType || r.leave_type || "").toLowerCase().includes("paid")))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
+
+                const pendingCasualDays = myLeaveRequests
+                  .filter(r => r.status === "pending" && ((r.leaveType || r.leave_type || "").toLowerCase().includes("casual") || (r.leaveType || r.leave_type || "").toLowerCase().includes("paid")))
+                  .reduce((sum, r) => sum + (Number(r.totalDays || r.total_days || parseInt(r.duration)) || 0), 0);
+
+                const rawCasualQuota = currentUser?.casualLeaves !== undefined
+                  ? Number(currentUser.casualLeaves)
+                  : (currentUser?.paid_leave_quota !== undefined ? Number(currentUser.paid_leave_quota) : Math.max(0, 6 - casualLeavesTaken));
+
+                const availableCasualDays = Math.max(0, rawCasualQuota - pendingCasualDays);
+
+                return (
+                  <div className="p-6 space-y-4">
+                    {/* Annual Leave circular progress */}
+                    <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-10 h-10 rounded-[12px] bg-brand-primary/10 text-brand-primary flex items-center justify-center flex-shrink-0">
+                          <Umbrella size={20} />
+                        </div>
+                        <div className="text-left">
+                          <span className="text-[10px] font-bold text-text-mut uppercase block">Annual Leave</span>
+                          <div className="flex items-baseline gap-1 mt-0.5">
+                            <span className="text-xl font-black text-text-main">{availableAnnualDays}</span>
+                            <span className="text-[10px] font-semibold text-text-sec">days</span>
+                            {pendingAnnualDays > 0 && (
+                              <span className="text-[10px] font-bold text-amber-500 ml-1">
+                                ({pendingAnnualDays} pend.)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {/* Circular progress SVG */}
+                      <div className="w-10 h-10 relative flex items-center justify-center">
+                        <svg className="w-full h-full transform -rotate-90">
+                          <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
+                          <circle cx="20" cy="20" r="16" className="text-brand-primary" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - (Math.max(0, Math.min(25, availableAnnualDays)) / 25.0) * 100} strokeLinecap="round" stroke="currentColor" />
+                        </svg>
+                      </div>
                     </div>
-                    <div className="text-left">
-                      <span className="text-[10px] font-bold text-text-mut uppercase block">Casual Leave</span>
-                      <div className="flex items-baseline gap-1 mt-0.5">
-                        <span className="text-xl font-black text-text-main">{currentUser.casualLeaves !== undefined ? currentUser.casualLeaves : 6}</span>
-                        <span className="text-[10px] font-semibold text-text-sec">days</span>
+
+                    {/* Sick Leave circular progress */}
+                    <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-10 h-10 rounded-[12px] bg-brand-danger/10 text-brand-danger flex items-center justify-center flex-shrink-0">
+                          <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M12 4v16m8-8H4" />
+                          </svg>
+                        </div>
+                        <div className="text-left">
+                          <span className="text-[10px] font-bold text-text-mut uppercase block">Sick Leave</span>
+                          <div className="flex items-baseline gap-1 mt-0.5">
+                            <span className="text-xl font-black text-text-main">{availableSickDays}</span>
+                            <span className="text-[10px] font-semibold text-text-sec">days</span>
+                            {pendingSickDays > 0 && (
+                              <span className="text-[10px] font-bold text-amber-500 ml-1">
+                                ({pendingSickDays} pend.)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {/* Circular progress SVG */}
+                      <div className="w-10 h-10 relative flex items-center justify-center">
+                        <svg className="w-full h-full transform -rotate-90">
+                          <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
+                          <circle cx="20" cy="20" r="16" className="text-brand-danger" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - (Math.max(0, Math.min(10, availableSickDays)) / 10.0) * 100} strokeLinecap="round" stroke="currentColor" />
+                        </svg>
+                      </div>
+                    </div>
+
+                    {/* Casual Leave circular progress */}
+                    <div className="flex items-center justify-between p-3.5 rounded-[16px] bg-bg-base/20 border border-border-card">
+                      <div className="flex items-center gap-3.5">
+                        <div className="w-10 h-10 rounded-[12px] bg-brand-success/10 text-brand-success flex items-center justify-center flex-shrink-0">
+                          <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="3">
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                          </svg>
+                        </div>
+                        <div className="text-left">
+                          <span className="text-[10px] font-bold text-text-mut uppercase block">Casual Leave</span>
+                          <div className="flex items-baseline gap-1 mt-0.5">
+                            <span className="text-xl font-black text-text-main">{availableCasualDays}</span>
+                            <span className="text-[10px] font-semibold text-text-sec">days</span>
+                            {pendingCasualDays > 0 && (
+                              <span className="text-[10px] font-bold text-amber-500 ml-1">
+                                ({pendingCasualDays} pend.)
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      {/* Circular progress SVG */}
+                      <div className="w-10 h-10 relative flex items-center justify-center">
+                        <svg className="w-full h-full transform -rotate-90">
+                          <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
+                          <circle cx="20" cy="20" r="16" className="text-brand-success" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - (Math.max(0, Math.min(6, availableCasualDays)) / 6.0) * 100} strokeLinecap="round" stroke="currentColor" />
+                        </svg>
                       </div>
                     </div>
                   </div>
-                  {/* Circular progress SVG */}
-                  <div className="w-10 h-10 relative flex items-center justify-center">
-                    <svg className="w-full h-full transform -rotate-90">
-                      <circle cx="20" cy="20" r="16" className="text-border-card" strokeWidth="3" fill="transparent" stroke="currentColor" />
-                      <circle cx="20" cy="20" r="16" className="text-brand-success" strokeWidth="3" fill="transparent" strokeDasharray="100" strokeDashoffset={100 - ((currentUser.casualLeaves !== undefined ? currentUser.casualLeaves : 6) / 6.0) * 100} strokeLinecap="round" stroke="currentColor" />
-                    </svg>
-                  </div>
-                </div>
-              </div>
+                );
+              })()}
 
               <div className="px-6 pb-6">
                 <button
@@ -2027,7 +2266,7 @@ export default function UserDashboard() {
                 </span>
               </div>
               <p className="text-[11px] text-text-sec font-semibold leading-relaxed">
-                {teamOnLeaveCount > 0 
+                {teamOnLeaveCount > 0
                   ? `${teamOnLeaveCount} team member${teamOnLeaveCount > 1 ? "s are" : " is"} currently on leave today.`
                   : "All team members in your department are active and available today."}
               </p>
@@ -2042,18 +2281,26 @@ export default function UserDashboard() {
     .filter(pl => (pl.status || "active") === "active" && !dismissedLeaves.includes(pl.id))
     .sort((a, b) => (a.startDate || "").localeCompare(b.startDate || ""));
 
-  
+
   const handleDownloadPayslip = () => {
     const element = document.getElementById('payslip-content');
     const opt = {
-      margin:       0.5,
-      filename:     `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
-      image:        { type: 'jpeg', quality: 0.98 },
-      html2canvas:  { scale: 2 },
-      jsPDF:        { unit: 'in', format: 'letter', orientation: 'portrait' }
+      margin: 0.5,
+      filename: `Payslip_${currentUser?.name}_${selectedPayslip?.month}_${selectedPayslip?.year}.pdf`,
+      image: { type: 'jpeg', quality: 0.98 },
+      html2canvas: { scale: 2 },
+      jsPDF: { unit: 'in', format: 'letter', orientation: 'portrait' }
     };
     html2pdf().set(opt).from(element).save();
   };
+
+  if (!currentUser) {
+    return (
+      <div className="flex items-center justify-center min-h-[400px]">
+        <div className="w-8 h-8 rounded-full border-2 border-brand-primary border-t-transparent animate-spin" />
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-5 sm:space-y-8 w-full max-w-[1400px] mx-auto">
@@ -2104,8 +2351,8 @@ export default function UserDashboard() {
 
           <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-5">
             {activePaidLeaves.map((pl) => (
-              <div 
-                key={pl.id} 
+              <div
+                key={pl.id}
                 onClick={() => setSelectedPaidLeaveDetail(pl)}
                 className="p-5 rounded-[20px] bg-gradient-to-br from-brand-primary/5 via-transparent to-transparent border border-border-card hover:border-brand-primary/30 shadow-sm hover:shadow-md hover:scale-[1.02] transition-all duration-300 cursor-pointer flex flex-col gap-3 group relative overflow-hidden text-left"
               >
@@ -2118,12 +2365,12 @@ export default function UserDashboard() {
                     <span className="bg-brand-primary/10 text-brand-primary text-[8px] font-black px-2.5 py-1 rounded-full whitespace-nowrap">
                       {pl.startDate && pl.endDate ? (
                         pl.startDate === pl.endDate ? (
-                          new Date(pl.startDate).toLocaleDateString([], { month: "short", day: "numeric" })
+                          formatDisplayDate(pl.startDate)
                         ) : (
-                          `${new Date(pl.startDate).toLocaleDateString([], { month: "short", day: "numeric" })} - ${new Date(pl.endDate).toLocaleDateString([], { month: "short", day: "numeric" })}`
+                          `${formatDisplayDate(pl.startDate)} - ${formatDisplayDate(pl.endDate)}`
                         )
                       ) : (
-                        new Date(pl.date || pl.createdAt).toLocaleDateString([], { month: "short", day: "numeric" })
+                        formatDisplayDate(pl.date || pl.createdAt)
                       )}
                     </span>
                     <button
@@ -2149,7 +2396,7 @@ export default function UserDashboard() {
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 sm:gap-6">
         <div>
           <h1 className="text-2xl sm:text-3xl font-extrabold text-text-main tracking-tight flex items-center gap-2.5 flex-wrap">
-            <span>Welcome back, {currentUser.name.split(" ")[0]}</span>
+            <span>Welcome back, {(currentUser?.name || "User").split(" ")[0]}</span>
             {(currentUser.employeeId || currentUser.employee_id) && (
               <span className="text-xs font-mono font-bold px-2.5 py-0.5 rounded-full bg-brand-primary/10 text-brand-primary border border-brand-primary/20">
                 {currentUser.employeeId || currentUser.employee_id}
@@ -2173,7 +2420,12 @@ export default function UserDashboard() {
           </div>
 
           {/* Top check in Shortcut */}
-          {!isCheckedIn && !isCheckedOut && !isOnBreak ? (
+          {isAttendanceLocked ? (
+            <span className="text-xs font-bold text-red-500 bg-red-500/10 border border-red-500/20 px-3.5 py-2 rounded-[10px] flex items-center gap-1.5 shadow-sm">
+              <Lock size={12} />
+              <span>{todayLog?.auto_checked_out ? "Auto Checked Out (Absent)" : "Attendance Locked (Absent)"}</span>
+            </span>
+          ) : !isCheckedIn && !isCheckedOut && !isOnBreak ? (
             isWithinShiftHours() ? (
               <button
                 onClick={handleCheckIn}
@@ -2213,14 +2465,24 @@ export default function UserDashboard() {
                 <span>check out</span>
               </button>
             </div>
-          ) : (
-            <span className="text-xs font-bold text-text-mut px-3 py-2 bg-bg-base rounded-[10px] flex items-center gap-2">
-              <span>Shift Ended</span>
-              <span className="text-[10px] font-mono text-text-sec bg-bg-card border border-border-card px-2 py-0.5 rounded">
-                {formatDuration(getElapsedWorkingMs())}
+          ) : isCheckedOut ? (
+            <div className="flex items-center gap-2">
+              <span className="text-xs font-bold text-text-mut px-3 py-2 bg-bg-base rounded-[10px] flex items-center gap-2">
+                <span>Shift Ended</span>
+                <span className="text-[10px] font-mono text-text-sec bg-bg-card border border-border-card px-2 py-0.5 rounded">
+                  {formatDuration(getElapsedWorkingMs())}
+                </span>
               </span>
-            </span>
-          )}
+              <button
+                onClick={handleCheckIn}
+                disabled={actionLoading || fetchingGps}
+                className="py-2.5 px-4 bg-brand-primary hover:bg-brand-hover text-white font-bold text-xs rounded-[10px] flex items-center gap-1.5 shadow-sm transition-all cursor-pointer"
+              >
+                <Play size={12} fill="#fff" />
+                <span>Resume Shift</span>
+              </button>
+            </div>
+          ) : null}
         </div>
       </div>
 
@@ -2228,32 +2490,33 @@ export default function UserDashboard() {
       <div className="bg-bg-card border border-border-card rounded-[20px] p-5 shadow-sm">
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
           <div className="flex items-center gap-2">
-            <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
+            <div className={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${isAttendanceLocked ? "bg-red-500 animate-pulse" :
               !isCheckedIn && !isCheckedOut && !isOnBreak ? "bg-slate-400" :
-              isCheckedIn ? "bg-brand-success animate-pulse" :
-              isOnBreak ? "bg-brand-warning animate-pulse" :
-              "bg-brand-primary"
-            }`} />
+                isCheckedIn ? "bg-brand-success animate-pulse" :
+                  isOnBreak ? "bg-brand-warning animate-pulse" :
+                    "bg-brand-primary"
+              }`} />
             <span className="text-sm font-extrabold text-text-main">
-              {!isCheckedIn && !isCheckedOut && !isOnBreak ? "Not Checked In" :
-               isCheckedIn ? "Active Shift" :
-               isOnBreak ? "On Break" : "Shift Completed"}
+              {isAttendanceLocked ? (todayLog?.auto_checked_out ? "Auto Checked Out (Absent)" : "Marked Absent (Locked)") :
+                !isCheckedIn && !isCheckedOut && !isOnBreak ? "Not Checked In" :
+                  isCheckedIn ? "Active Shift" :
+                    isOnBreak ? "On Break" : "Shift Completed"}
             </span>
             <span className="text-xs text-text-mut font-semibold">
               ({shiftProgressPercent}% of shift)
             </span>
           </div>
           <div className="flex items-center gap-3 text-xs font-mono font-bold text-text-sec">
-            {todayLog?.checkInTime && (
+            {(todayLog?.latestCheckInTime || todayLog?.checkInTime || todayLog?.check_in) && (
               <span className="flex items-center gap-1">
                 <Play size={10} className="text-brand-success" fill="currentColor" />
-                In: {new Date(todayLog.checkInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                In: {new Date(todayLog.latestCheckInTime || todayLog.lastCheckInTime || todayLog.checkInTime || todayLog.check_in).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
             )}
-            {todayLog?.checkOutTime && (
+            {(isCheckedOut || isAttendanceLocked) && (todayLog?.checkOutTime || todayLog?.check_out || todayLog?.penalty_applied_at) && (
               <span className="flex items-center gap-1">
                 <Square size={10} className="text-brand-danger" fill="currentColor" />
-                Out: {new Date(todayLog.checkOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                Out: {new Date(todayLog.checkOutTime || todayLog.check_out || todayLog.penalty_applied_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
               </span>
             )}
           </div>
@@ -2262,12 +2525,11 @@ export default function UserDashboard() {
         {/* Progress bar track */}
         <div className="w-full h-3 bg-bg-base rounded-full overflow-hidden border border-border-card">
           <div
-            className={`h-full rounded-full transition-all duration-700 ease-in-out relative overflow-hidden ${
-              shiftProgressPercent >= 100 ? "bg-brand-success" :
+            className={`h-full rounded-full transition-all duration-700 ease-in-out relative overflow-hidden ${shiftProgressPercent >= 100 ? "bg-brand-success" :
               isOnBreak ? "bg-brand-warning" :
-              isCheckedIn ? "bg-brand-primary" :
-              "bg-slate-400"
-            }`}
+                isCheckedIn ? "bg-brand-primary" :
+                  "bg-slate-400"
+              }`}
             style={{ width: `${Math.max(shiftProgressPercent > 0 ? 2 : 0, shiftProgressPercent)}%` }}
           >
             {/* Shimmer animation for active shift */}
@@ -2296,8 +2558,45 @@ export default function UserDashboard() {
 
           {/* Card 1: Shift Control / Active Action Panel */}
           <div className="bg-bg-card border border-border-card rounded-[24px] p-6 lg:p-8 shadow-sm flex flex-col justify-center items-center min-h-[280px]">
+            {/* Action State: 0. ATTENDANCE LOCKED (ABSENT PENALTY) */}
+            {isAttendanceLocked && (
+              <div className="text-center max-w-md p-6 w-full animate-fade-in">
+                <div className="w-16 h-16 rounded-full bg-red-500/10 text-red-500 flex items-center justify-center mx-auto mb-4 border border-red-500/25">
+                  <Lock size={28} />
+                </div>
+                <h3 className="text-xl font-extrabold text-text-main mb-1.5">
+                  {todayLog?.auto_checked_out ? "Attendance Marked Absent & Auto Checked Out" : "Attendance Marked Absent & Locked"}
+                </h3>
+                <p className="text-xs text-text-sec mb-4 leading-relaxed font-semibold">
+                  {todayLog?.penalty_status === "unseen_task_penalty"
+                    ? <>You did not acknowledge an assigned task within 10 minutes. Your attendance has been marked <strong className="text-red-500">Absent</strong> and check-in is locked for today.</>
+                    : todayLog?.penalty_status === "missed_hourly_report_penalty"
+                      ? <>You missed submitting required progress reports (report overdue for &gt; 30 mins, 60 mins total). Your attendance has been marked <strong className="text-red-500">Absent</strong>, locked, and shift automatically checked out.</>
+                      : <>Your attendance has been marked <strong className="text-red-500">Absent</strong> and check-in is locked for today.</>}
+                </p>
+                {todayLog?.penalty_reason && (
+                  <div className="mb-4 p-3 bg-red-500/5 border border-red-500/20 rounded-[12px] text-[11px] font-mono text-red-400">
+                    {todayLog.penalty_reason}
+                  </div>
+                )}
+                {/* Frozen time display */}
+                <div className="relative w-full max-w-[260px] bg-bg-base/70 p-3 rounded-[16px] border border-dashed border-red-500/25 flex flex-col items-center justify-center mx-auto mb-4 overflow-hidden">
+                  <div className="text-2xl font-mono font-extrabold text-red-400 tracking-wider mb-0.5">
+                    {formatDuration(getElapsedWorkingMs())}
+                  </div>
+                  <span className="text-[9px] font-bold text-text-sec uppercase tracking-wide">
+                    Shift Time Frozen at Auto Check-Out
+                  </span>
+                </div>
+                <div className="p-3 bg-bg-base/70 border border-border-card rounded-[14px] text-xs text-text-sec font-semibold flex items-center justify-center gap-2">
+                  <ShieldAlert size={16} className="text-amber-500 flex-shrink-0" />
+                  <span>Check-in can only be unlocked and returned by your Administrator.</span>
+                </div>
+              </div>
+            )}
+
             {/* Action State: 1. NOT CHECKED IN AND SHIFT NOT ACTIVE */}
-            {!isCheckedIn && !isCheckedOut && !isOnBreak && !isWithinShiftHours() && (
+            {!isAttendanceLocked && !isCheckedIn && !isCheckedOut && !isOnBreak && !isWithinShiftHours() && (
               <div className="text-center max-w-md p-4">
                 <div className="w-16 h-16 rounded-full bg-brand-warning/10 text-brand-warning flex items-center justify-center mx-auto mb-5">
                   <Clock size={28} />
@@ -2313,7 +2612,7 @@ export default function UserDashboard() {
             )}
 
             {/* Action State: 2. NOT CHECKED IN AND SHIFT IS ACTIVE */}
-            {!isCheckedIn && !isCheckedOut && !isOnBreak && isWithinShiftHours() && (
+            {!isAttendanceLocked && !isCheckedIn && !isCheckedOut && !isOnBreak && isWithinShiftHours() && (
               <div className="text-center max-w-md p-4">
                 <div className="w-16 h-16 rounded-full bg-brand-primary/10 text-brand-primary flex items-center justify-center mx-auto mb-5 animate-pulse">
                   <Play size={24} fill="currentColor" className="ml-1" />
@@ -2346,7 +2645,7 @@ export default function UserDashboard() {
                   </div>
                   <h3 className="text-xl font-bold text-text-main mb-1">Shift In Progress</h3>
                   <p className="text-sm text-text-sec mb-4">
-                    You checked in today at <strong className="text-text-main">{new Date(todayLog.checkInTime || todayLog.check_in || currentTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>.
+                    You checked in today at <strong className="text-text-main">{new Date(todayLog.latestCheckInTime || todayLog.lastCheckInTime || todayLog.checkInTime || todayLog.check_in || currentTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</strong>.
                   </p>
 
                   {/* Digital Clock Shift Duration Ticker */}
@@ -2362,7 +2661,7 @@ export default function UserDashboard() {
                   {/* Daily 3-Break System: Resumed breaks are removed from system */}
                   {(() => {
                     const breaksList = Array.isArray(todayLog?.breaks) ? todayLog.breaks : [];
-                    
+
                     const isBreak1Resumed = breaksList.some(b => {
                       const t = String(b.breakType || b.type || "").toLowerCase();
                       return (t === "short" || t === "break1") && Boolean(b.end || b.resumeTime);
@@ -2538,19 +2837,19 @@ export default function UserDashboard() {
 
                 <div className="inline-flex py-2 px-4 bg-brand-success/5 border border-brand-success/20 rounded-[12px] text-xs font-bold text-brand-success gap-1.5 uppercase tracking-wide mb-5">
                   <span>Logged:</span>
-                  <strong>{((todayLog?.totalWorkingMinutes || 0) / 60).toFixed(2)} hrs</strong>
+                  <strong>{(((todayLog?.totalWorkingMinutes ?? todayLog?.duration_minutes ?? Math.floor(getElapsedWorkingMs() / 60000)) || 0) / 60).toFixed(2)} hrs</strong>
                 </div>
 
                 {/* Re-check-in CTA */}
                 <div className="pt-2 border-t border-border-card/60 max-w-md mx-auto">
-                  <p className="text-xs text-text-sec mb-3">Need to continue working today? You can check in again anytime.</p>
+                  <p className="text-xs text-text-sec mb-3">Need to continue working today? Check in with biometric face verification to resume your shift.</p>
                   <button
                     onClick={handleCheckIn}
                     disabled={actionLoading || fetchingGps}
                     className="px-8 py-3 bg-brand-primary hover:bg-brand-hover text-white font-extrabold text-xs rounded-[14px] flex items-center justify-center gap-2 mx-auto shadow-md shadow-brand-primary/15 transition-all cursor-pointer"
                   >
                     <Play size={14} fill="#fff" />
-                    <span>Check In Again</span>
+                    <span>Resume Shift (Biometric Required)</span>
                   </button>
                 </div>
               </div>
@@ -2577,19 +2876,19 @@ export default function UserDashboard() {
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={weeklyHoursData} margin={{ top: 10, right: 0, left: -20, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#334155" opacity={0.2} />
-                  <XAxis 
-                    dataKey="label" 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fontSize: 10, fill: '#64748b', fontWeight: 'bold' }} 
-                    dy={10} 
+                  <XAxis
+                    dataKey="label"
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fontSize: 10, fill: '#64748b', fontWeight: 'bold' }}
+                    dy={10}
                   />
-                  <YAxis 
-                    axisLine={false} 
-                    tickLine={false} 
-                    tick={{ fontSize: 10, fill: '#64748b', fontWeight: 'bold' }} 
+                  <YAxis
+                    axisLine={false}
+                    tickLine={false}
+                    tick={{ fontSize: 10, fill: '#64748b', fontWeight: 'bold' }}
                   />
-                  <Tooltip 
+                  <Tooltip
                     cursor={{ fill: '#f1f5f9', opacity: 0.1 }}
                     contentStyle={{ backgroundColor: '#0f172a', border: 'none', borderRadius: '8px', color: '#fff', fontSize: '12px', fontWeight: 'bold' }}
                     itemStyle={{ color: '#fff' }}
@@ -2658,13 +2957,13 @@ export default function UserDashboard() {
                     <div className="text-xs font-bold text-brand-primary flex items-center gap-1 animate-pulse">
                       <Clock size={12} />
                       {(() => {
-                         const startedTime = new Date(task.timerStartedAt).getTime();
-                         const rawElapsed = Math.max(0, Math.floor((currentTime.getTime() - startedTime) / 1000));
-                         const elapsed = Math.min(rawElapsed, 8 * 3600);
-                         const h = Math.floor(elapsed / 3600);
-                         const m = Math.floor((elapsed % 3600) / 60);
-                         const s = elapsed % 60;
-                         return `${h > 0 ? h + 'h ' : ''}${m}m ${s}s`;
+                        const startedTime = new Date(task.timerStartedAt).getTime();
+                        const rawElapsed = Math.max(0, Math.floor((currentTime.getTime() - startedTime) / 1000));
+                        const elapsed = Math.min(rawElapsed, 8 * 3600);
+                        const h = Math.floor(elapsed / 3600);
+                        const m = Math.floor((elapsed % 3600) / 60);
+                        const s = elapsed % 60;
+                        return `${h > 0 ? h + 'h ' : ''}${m}m ${s}s`;
                       })()}
                     </div>
                   </div>
@@ -2672,60 +2971,60 @@ export default function UserDashboard() {
               </div>
             </div>
           )}
-            {/* Birthdays & News Card */}
-            <div className="bg-bg-card border border-border-card rounded-[24px] overflow-hidden shadow-sm">
-              <div className="bg-gradient-to-r from-brand-primary to-indigo-600 p-5 text-white text-left flex items-center justify-between">
-                <div>
-                  <span className="text-[10px] font-bold text-white/70 uppercase tracking-wider block">HAPPENING NOW</span>
-                  <h3 className="font-extrabold text-base text-white mt-0.5 flex items-center gap-2">
-                    {birthdays.length > 0 ? (
-                      <>Upcoming Birthdays <Cake size={18} /></>
-                    ) : (
-                      <>Important Updates <Newspaper size={18} /></>
-                    )}
-                  </h3>
+          {/* Birthdays & News Card */}
+          <div className="bg-bg-card border border-border-card rounded-[24px] overflow-hidden shadow-sm">
+            <div className="bg-gradient-to-r from-brand-primary to-indigo-600 p-5 text-white text-left flex items-center justify-between">
+              <div>
+                <span className="text-[10px] font-bold text-white/70 uppercase tracking-wider block">HAPPENING NOW</span>
+                <h3 className="font-extrabold text-base text-white mt-0.5 flex items-center gap-2">
+                  {birthdays.length > 0 ? (
+                    <>Upcoming Birthdays <Cake size={18} /></>
+                  ) : (
+                    <>Important Updates <Newspaper size={18} /></>
+                  )}
+                </h3>
+              </div>
+              {birthdays.length > 0 ? (
+                <div className="bg-white/20 p-2 rounded-full animate-pulse flex-shrink-0">
+                  <svg className="w-5 h-5 text-yellow-300" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z" /></svg>
                 </div>
-                {birthdays.length > 0 ? (
-                  <div className="bg-white/20 p-2 rounded-full animate-pulse flex-shrink-0">
-                    <svg className="w-5 h-5 text-yellow-300" fill="currentColor" viewBox="0 0 24 24"><path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/></svg>
-                  </div>
-                ) : (
-                  <div className="bg-white/20 p-2 rounded-full flex-shrink-0">
-                    <svg className="w-5 h-5 text-blue-200" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9.5a2.5 2.5 0 00-2.5-2.5H15M9 11l3 3L22 4"/></svg>
-                  </div>
-                )}
-              </div>
-              <div className="p-5 text-left">
-                {birthdays.length > 0 ? (
-                  <div className="space-y-4">
-                    {birthdays.map((b, idx) => (
-                      <div key={idx} className={`flex items-center gap-3 p-3 rounded-[12px] border transition-all relative overflow-hidden ${b.isBirthdayToday ? 'bg-gradient-to-r from-amber-500/10 via-rose-500/5 to-amber-500/10 border-amber-500/40 shadow-[0_0_15px_rgba(245,158,11,0.15)] scale-[1.02]' : 'bg-bg-base/30 border-border-card hover:border-brand-primary/30'}`}>
-                        {b.isBirthdayToday && (
-                           <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent" style={{ animation: "shimmer 2s infinite" }} />
-                        )}
-                        <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold uppercase shadow-sm flex-shrink-0 z-10 overflow-hidden ${b.isBirthdayToday ? 'bg-amber-500/20 text-amber-500' : 'bg-brand-primary/10 text-brand-primary'}`}>
-                          {b.avatar ? (
-                            <img src={b.avatar} alt={b.name} className="w-full h-full object-cover" />
-                          ) : b.isBirthdayToday ? (
-                            <Cake size={20} className="animate-bounce" />
-                          ) : (
-                            b.name ? b.name.charAt(0) : "U"
-                          )}
-                        </div>
-                        <div className="z-10">
-                          <h4 className="font-bold text-sm text-text-main">{b.name}</h4>
-                          <p className={`text-xs font-semibold ${b.isBirthdayToday ? 'text-amber-500' : 'text-brand-primary'}`}>
-                            {b.isBirthdayToday ? "🎉 Today!" : "Tomorrow!"}
-                          </p>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-xs text-text-mut text-center py-4 italic font-semibold">No new updates today.</p>
-                )}
-              </div>
+              ) : (
+                <div className="bg-white/20 p-2 rounded-full flex-shrink-0">
+                  <svg className="w-5 h-5 text-blue-200" fill="none" stroke="currentColor" strokeWidth="2" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" d="M19 20H5a2 2 0 01-2-2V6a2 2 0 012-2h10a2 2 0 012 2v1m2 13a2 2 0 01-2-2V7m2 13a2 2 0 002-2V9.5a2.5 2.5 0 00-2.5-2.5H15M9 11l3 3L22 4" /></svg>
+                </div>
+              )}
             </div>
+            <div className="p-5 text-left">
+              {birthdays.length > 0 ? (
+                <div className="space-y-4">
+                  {birthdays.map((b, idx) => (
+                    <div key={idx} className={`flex items-center gap-3 p-3 rounded-[12px] border transition-all relative overflow-hidden ${b.isBirthdayToday ? 'bg-gradient-to-r from-amber-500/10 via-rose-500/5 to-amber-500/10 border-amber-500/40 shadow-[0_0_15px_rgba(245,158,11,0.15)] scale-[1.02]' : 'bg-bg-base/30 border-border-card hover:border-brand-primary/30'}`}>
+                      {b.isBirthdayToday && (
+                        <div className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent" style={{ animation: "shimmer 2s infinite" }} />
+                      )}
+                      <div className={`w-10 h-10 rounded-full flex items-center justify-center font-bold uppercase shadow-sm flex-shrink-0 z-10 overflow-hidden ${b.isBirthdayToday ? 'bg-amber-500/20 text-amber-500' : 'bg-brand-primary/10 text-brand-primary'}`}>
+                        {b.avatar ? (
+                          <img src={b.avatar} alt={b.name} className="w-full h-full object-cover" />
+                        ) : b.isBirthdayToday ? (
+                          <Cake size={20} className="animate-bounce" />
+                        ) : (
+                          b.name ? b.name.charAt(0) : "U"
+                        )}
+                      </div>
+                      <div className="z-10">
+                        <h4 className="font-bold text-sm text-text-main">{b.name}</h4>
+                        <p className={`text-xs font-semibold ${b.isBirthdayToday ? 'text-amber-500' : 'text-brand-primary'}`}>
+                          {b.isBirthdayToday ? "🎉 Today!" : "Tomorrow!"}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-text-mut text-center py-4 italic font-semibold">No new updates today.</p>
+              )}
+            </div>
+          </div>
 
           {/* Card 1: GPS Coordinates Card */}
           <div className="bg-bg-card border border-border-card rounded-[24px] p-6 shadow-sm">
@@ -2775,7 +3074,7 @@ export default function UserDashboard() {
             <div className="relative flex gap-6 overflow-x-auto text-left py-2 mt-2 [&::-webkit-scrollbar]:hidden">
               {/* Horizontal Line Background */}
               <div className="absolute top-4 left-0 right-0 h-px bg-border-card" />
-              
+
               {recentActivities.map((act, idx) => {
                 let dotColor = "bg-brand-primary";
                 if (act.type === "out") dotColor = "bg-brand-danger";
@@ -2809,8 +3108,8 @@ export default function UserDashboard() {
               <span>View All History</span>
               <ChevronRight size={14} />
             </button>
+          </div>
         </div>
-      </div>
       </div>
 
       {/* Biometric Verification Modal */}

@@ -1,7 +1,7 @@
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import crypto from "crypto";
-import { query } from "../config/db.js";
+import pool, { query } from "../config/db.js";
 import { generateToken } from "../middlewares/auth.js";
 import { sendWelcomeEmail, sendPasswordResetEmail, sendOtpEmail } from "../services/emailService.js";
 import auditService from "../services/auditService.js";
@@ -26,9 +26,12 @@ const mapUserProfile = (user) => {
     company_id: user.company_id,
     shiftStart: user.shift_start,
     shiftEnd: user.shift_end,
-    annualLeaves: Number(user.casual_leave_quota || 25),
-    sickLeaves: Number(user.sick_leave_quota || 10),
-    casualLeaves: Number(user.paid_leave_quota || 6),
+    annualLeaves: user.casual_leave_quota !== null && user.casual_leave_quota !== undefined ? Number(user.casual_leave_quota) : 25,
+    sickLeaves: user.sick_leave_quota !== null && user.sick_leave_quota !== undefined ? Number(user.sick_leave_quota) : 10,
+    casualLeaves: user.paid_leave_quota !== null && user.paid_leave_quota !== undefined ? Number(user.paid_leave_quota) : 6,
+    casual_leave_quota: user.casual_leave_quota !== null && user.casual_leave_quota !== undefined ? Number(user.casual_leave_quota) : 25,
+    sick_leave_quota: user.sick_leave_quota !== null && user.sick_leave_quota !== undefined ? Number(user.sick_leave_quota) : 10,
+    paid_leave_quota: user.paid_leave_quota !== null && user.paid_leave_quota !== undefined ? Number(user.paid_leave_quota) : 6,
     isProjectManager: user.is_project_manager,
     projects: Array.isArray(user.projects) ? user.projects : (meta.projects || []),
     tasks: Array.isArray(meta.tasks) ? meta.tasks : []
@@ -173,7 +176,8 @@ export const login = async (req, res) => {
       mfaRequired: true,
       pendingToken,
       email: user.email,
-      message: "A 6-digit verification code has been sent to your registered email address."
+      message: "A 6-digit verification code has been sent to your registered email address.",
+      ...((!process.env.NODE_ENV || process.env.NODE_ENV === "development") ? { devOtp: otp } : {})
     });
   } catch (err) {
     console.error("Login error:", err);
@@ -503,6 +507,190 @@ export const register = async (req, res) => {
   } catch (err) {
     console.error("Registration error:", err);
     res.status(500).json({ error: "Internal server error during registration." });
+  }
+};
+
+export const registerWorkspace = async (req, res) => {
+  const client = await pool.connect();
+  try {
+    const {
+      orgName,
+      slug,
+      serviceType,
+      orgSize,
+      ceoName,
+      gstNumber,
+      plan = "Demo Plan",
+      adminName,
+      adminEmail,
+      adminPassword,
+      programType = "Full-Time",
+      shiftStart = "09:00",
+      shiftEnd = "18:00",
+      designation = "Company Admin",
+      employeeId = "ADMIN-01",
+      status = "pending"
+    } = req.body;
+
+    if (!orgName || !adminName || !adminEmail || !adminPassword) {
+      return res.status(400).json({ error: "Organization name, admin name, email, and password are required." });
+    }
+
+    if (String(adminPassword).length < 6) {
+      return res.status(400).json({ error: "Admin password should be at least 6 characters long." });
+    }
+
+    const cleanEmail = String(adminEmail).toLowerCase().trim();
+    const existingUser = await client.query(
+      "SELECT id FROM users WHERE LOWER(TRIM(email)) = LOWER($1)",
+      [cleanEmail]
+    );
+    if (existingUser.rows.length > 0) {
+      return res.status(409).json({ error: "User with this email already exists." });
+    }
+
+    const companyId = "comp-" + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
+    const userId = "usr_" + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
+
+    let cleanSlug = (slug || orgName)
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, "")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+    if (!cleanSlug) {
+      cleanSlug = companyId;
+    }
+
+    const existingSlug = await client.query(
+      "SELECT id FROM companies WHERE LOWER(slug) = $1 OR LOWER(id) = $1",
+      [cleanSlug]
+    );
+    if (existingSlug.rows.length > 0) {
+      cleanSlug = `${cleanSlug}-${Math.random().toString(36).substr(2, 4)}`;
+    }
+
+    const defaultPayroll = {
+      pf: true,
+      esi: true,
+      pt: false,
+      insurance: false,
+      insuranceAmount: 0,
+      workingDays: 30,
+      basicPercentage: 50,
+      otherAllowancePercentage: 30
+    };
+
+    const settings = {
+      address: "",
+      serviceType: serviceType || "",
+      orgSize: orgSize || "",
+      ceoName: ceoName || "",
+      gstNumber: gstNumber || "",
+      adminId: userId,
+      payrollSettings: defaultPayroll,
+      modules: []
+    };
+
+    const salt = await bcrypt.genSalt(10);
+    const passwordHash = await bcrypt.hash(adminPassword, salt);
+
+    await client.query("BEGIN");
+
+    const compRes = await client.query(
+      `INSERT INTO companies (id, name, slug, plan, settings, status)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+       RETURNING *`,
+      [companyId, orgName.trim(), cleanSlug, plan, JSON.stringify(settings), status]
+    );
+    const company = compRes.rows[0];
+
+    const userRes = await client.query(
+      `INSERT INTO users (
+         id, name, email, password_hash, department, designation, program_type,
+         shift_start, shift_end, company_id, role, employee_id
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+       RETURNING id, name, email, role, department, designation, program_type, shift_start, shift_end, company_id, employee_id, created_at`,
+      [
+        userId,
+        adminName.trim(),
+        cleanEmail,
+        passwordHash,
+        "Administration",
+        designation,
+        programType,
+        shiftStart,
+        shiftEnd,
+        companyId,
+        "admin",
+        employeeId
+      ]
+    );
+    const newUser = userRes.rows[0];
+
+    await client.query("COMMIT");
+
+    // Seed default environment settings non-critically
+    try {
+      const defaultSettings = [
+        {
+          category: "security",
+          key: "geofence_settings",
+          value: { enable_geofencing: false, allowed_radius_meters: 100, require_selfie: false }
+        },
+        {
+          category: "work_schedule",
+          key: "work_hours",
+          value: { shift_start: shiftStart || "09:00", shift_end: shiftEnd || "18:00", grace_period_minutes: 15, half_day_hours: 4.5, full_day_hours: 8 }
+        },
+        {
+          category: "leave_policy",
+          key: "default_quotas",
+          value: { casual_leaves_per_year: 25, sick_leaves_per_year: 10, paid_leaves_per_year: 6, allow_half_day: true }
+        },
+        {
+          category: "payroll_policy",
+          key: "salary_structure",
+          value: { basic_percentage: 50, hra_percentage: 30, allowances_percentage: 20, pf_employee_percent: 12, esi_employee_percent: 0.75 }
+        }
+      ];
+
+      for (const s of defaultSettings) {
+        const envId = "env_" + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
+        await query(
+          `INSERT INTO environment_settings (id, company_id, category, key, value)
+           VALUES ($1, $2, $3, $4, $5::jsonb)
+           ON CONFLICT (id) DO NOTHING`,
+          [envId, companyId, s.category, s.key, JSON.stringify(s.value)]
+        );
+      }
+    } catch (envSeedErr) {
+      console.warn("Could not seed default environment settings for workspace:", envSeedErr.message);
+    }
+
+    const token = generateToken({
+      id: newUser.id,
+      email: newUser.email,
+      role: newUser.role,
+      companyId: newUser.company_id
+    });
+
+    sendWelcomeEmail({
+      email: newUser.email,
+      name: newUser.name,
+      employeeId,
+      shiftStart,
+      shiftEnd,
+      role: newUser.role
+    }).catch(e => console.error("Error sending welcome email:", e));
+
+    res.status(201).json({ token, user: newUser, company });
+  } catch (err) {
+    try { await client.query("ROLLBACK"); } catch {}
+    console.error("Workspace registration error:", err);
+    res.status(500).json({ error: "Internal server error during workspace registration." });
+  } finally {
+    client.release();
   }
 };
 

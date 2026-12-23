@@ -1,10 +1,35 @@
-
 // ============================================================================
 // HRMS POSTGRESQL DIRECT BACKEND CLIENT LAYER (ZERO FIRESTORE DEPENDENCY)
 // ============================================================================
 
 const PRODUCTION_API_URL = "https://attendance-cgs-production.up.railway.app/api";
-const LOCAL_API_URL = "http://localhost:5001/api";
+// Note: Port 5002 is dedicated to the Python Face Verification microservice, never route general API calls to 5002
+const LOCAL_API_PORTS = [5001, 5003, 5000, 3001, 8080];
+
+const buildCandidateUrls = (endpoint) => {
+  const cleanEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
+  const candidateUrls = [];
+
+  if (import.meta.env.VITE_API_URL) {
+    const envBase = import.meta.env.VITE_API_URL.replace(/\/+$/, "");
+    candidateUrls.push(`${envBase}${cleanEndpoint}`);
+  }
+
+  if (isLocal) {
+    for (const port of LOCAL_API_PORTS) {
+      candidateUrls.push(`http://localhost:${port}/api${cleanEndpoint}`);
+      candidateUrls.push(`http://127.0.0.1:${port}/api${cleanEndpoint}`);
+    }
+  } else {
+    candidateUrls.push(`${PRODUCTION_API_URL}${cleanEndpoint}`);
+    if (typeof window !== "undefined" && window.location.origin) {
+      candidateUrls.push(`${window.location.origin}/api${cleanEndpoint}`);
+    }
+  }
+
+  return [...new Set(candidateUrls)];
+};
 
 const getHeaders = () => {
   const token = localStorage.getItem("att_auth_token");
@@ -14,35 +39,15 @@ const getHeaders = () => {
   };
 };
 
-// Resilient API Fetch with Local/Railway auto-fallback
+// Resilient API Fetch with Centralized Local (Port 5001) & Railway auto-fallback
 export const apiFetch = async (endpoint, options = {}) => {
-  const cleanEndpoint = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
   const isLocal = typeof window !== "undefined" && (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1");
-
-  // Determine candidate URLs (prioritize local backend when developing locally)
-  const candidateUrls = [];
-  if (import.meta.env.VITE_API_URL) {
-    const envBase = import.meta.env.VITE_API_URL.replace(/\/+$/, "");
-    candidateUrls.push(`${envBase}${cleanEndpoint}`);
-  }
-  if (isLocal) {
-    candidateUrls.push(`http://localhost:5001/api${cleanEndpoint}`);
-    candidateUrls.push(`${LOCAL_API_URL}${cleanEndpoint}`);
-    candidateUrls.push(`http://localhost:5000/api${cleanEndpoint}`);
-    candidateUrls.push(`http://localhost:5005/api${cleanEndpoint}`);
-  } else {
-    candidateUrls.push(`${PRODUCTION_API_URL}${cleanEndpoint}`);
-    if (typeof window !== "undefined" && window.location.origin) {
-      candidateUrls.push(`${window.location.origin}/api${cleanEndpoint}`);
-    }
-  }
-
-  // Remove duplicates
-  const uniqueUrls = [...new Set(candidateUrls)];
+  const uniqueUrls = buildCandidateUrls(endpoint);
 
   let lastError = null;
 
-  for (const url of uniqueUrls) {
+  for (let index = 0; index < uniqueUrls.length; index += 1) {
+    const url = uniqueUrls[index];
     try {
       const response = await fetch(url, {
         ...options,
@@ -54,8 +59,10 @@ export const apiFetch = async (endpoint, options = {}) => {
 
       const contentType = response.headers.get("content-type") || "";
 
-      // If server returned HTML (e.g. AirTunes 403 or SPA fallback index.html for unhandled /api route) or 405 Method Not Allowed,
-      // this server doesn't host the real API; continue to the next candidate server.
+      if ((response.status === 404 || response.status === 405) && isLocal && index < uniqueUrls.length - 1) {
+        continue;
+      }
+
       if (response.status === 405 || (!contentType.includes("application/json") && response.ok) || (!contentType.includes("application/json") && response.status === 403)) {
         continue;
       }
@@ -64,8 +71,6 @@ export const apiFetch = async (endpoint, options = {}) => {
         return await response.json();
       }
 
-      // If the API server returned a structured JSON response (400, 401, 403, 429, 500, etc.),
-      // it is a real response from the HRMS backend - parse and throw immediately.
       if (contentType.includes("application/json")) {
         const err = await response.json().catch(() => ({ error: response.statusText }));
         const apiError = new Error(err.error || err.message || `Request failed with status ${response.status}`);
@@ -73,7 +78,10 @@ export const apiFetch = async (endpoint, options = {}) => {
         apiError.status = response.status;
         apiError.code = err.code;
 
-        // Auto-redirect if session was revoked remotely
+        if ((response.status === 404 || response.status === 405) && isLocal && index < uniqueUrls.length - 1) {
+          continue;
+        }
+
         if (response.status === 401 && (err.code === "SESSION_REVOKED" || (err.error && err.error.includes("Session has been revoked")))) {
           localStorage.removeItem("att_auth_token");
           localStorage.removeItem("att_current_user");
@@ -93,6 +101,10 @@ export const apiFetch = async (endpoint, options = {}) => {
       }
       lastError = err;
     }
+  }
+
+  if (isLocal && lastError?.message === "Failed to fetch") {
+    throw new Error("Unable to reach the backend server. Please ensure the HRMS server is running on port 5001.");
   }
 
   throw lastError || new Error(`Failed to fetch ${endpoint}`);
@@ -128,7 +140,8 @@ export const loginUser = async (email, password, companySlug = "") => {
       mfaRequired: true,
       pendingToken: res.pendingToken,
       email: res.email || cleanEmail,
-      message: res.message
+      message: res.message,
+      devOtp: res.devOtp
     };
   }
 
@@ -251,6 +264,34 @@ export const registerUser = async (name, department, programType, email, passwor
   localStorage.setItem("att_current_user", JSON.stringify(user));
   window.dispatchEvent(new Event("local-auth-updated"));
   return user;
+};
+
+export const registerWorkspace = async (workspaceData) => {
+  const res = await apiFetch("/auth/register-workspace", {
+    method: "POST",
+    body: JSON.stringify(workspaceData)
+  });
+
+  if (res.token) {
+    localStorage.setItem("att_auth_token", res.token);
+  }
+
+  const meta = res.user?.metadata && typeof res.user?.metadata === "object" ? res.user.metadata : {};
+  const empId = res.user?.employeeId || res.user?.employee_id || meta.employeeId || meta.employee_id || "ADMIN-01";
+
+  const user = {
+    ...res.user,
+    ...meta,
+    uid: res.user?.id || res.id,
+    id: res.user?.id || res.id,
+    employeeId: empId,
+    employee_id: empId,
+    companyId: res.user?.company_id || res.user?.companyId || res.company?.id || ""
+  };
+
+  localStorage.setItem("att_current_user", JSON.stringify(user));
+  window.dispatchEvent(new Event("local-auth-updated"));
+  return { user, company: res.company };
 };
 
 export const logoutUser = async () => {
@@ -409,16 +450,33 @@ export const checkIn = async (userId, location = {}, verificationSessionToken = 
 };
 
 export const checkOut = async (userId, location = {}, verificationSessionToken = null) => {
-  const uid = typeof userId === "object" && userId !== null ? (userId.uid || userId.id) : userId;
-  const companyId = typeof userId === "object" && userId !== null ? userId.companyId : undefined;
+  let cur = null;
+  try {
+    cur = JSON.parse(localStorage.getItem("att_current_user") || "null");
+  } catch {}
+
+  const uid = typeof userId === "object" && userId !== null 
+    ? (userId.uid || userId.id) 
+    : (userId || cur?.uid || cur?.id);
+  const companyId = typeof userId === "object" && userId !== null 
+    ? (userId.companyId || userId.company_id) 
+    : (cur?.companyId || cur?.company_id);
   const date = getLocalDateString();
   const token = typeof location === "object" && location?.verificationSessionToken
     ? location.verificationSessionToken
     : verificationSessionToken;
-  return apiFetch("/attendance/check-out", {
+
+  const result = await apiFetch("/attendance/check-out", {
     method: "POST",
     body: JSON.stringify({ userId: uid, companyId, date, location, verificationSessionToken: token })
   });
+
+  // Stop any active task timers when user clocks out
+  try {
+    await stopAllTaskTimers(uid);
+  } catch {}
+
+  return result;
 };
 
 export const startBreak = async (userId, breakType = "short", location = {}) => {
@@ -682,9 +740,9 @@ export const subscribeToRegularizationRequests = (companyId, callback) => {
 // ----------------------------------------------------
 
 export const createProject = async (...args) => {
-  let name, description, teamMembers, deadline, companyId, startDate, managerId, status;
+  let name, description, teamMembers, deadline, companyId, startDate, endDate, managerId, status;
   if (typeof args[0] === "object") {
-    ({ name, description, teamMembers, deadline, companyId, startDate, managerId, status } = args[0]);
+    ({ name, description, teamMembers, deadline, companyId, startDate, endDate, managerId, status } = args[0]);
   } else {
     [name, description, teamMembers = [], deadline = "", companyId = "", startDate = "", managerId = "", status = "Ongoing"] = args;
   }
@@ -694,10 +752,10 @@ export const createProject = async (...args) => {
       name,
       description,
       teamMembers,
-      deadline,
+      deadline: endDate || deadline || null,
       companyId,
-      startDate: startDate || deadline,
-      endDate: deadline,
+      startDate: startDate || (deadline && !endDate ? deadline : null),
+      endDate: endDate || deadline || null,
       managerId,
       status
     })
@@ -755,6 +813,13 @@ export const updateTask = async (taskId, updates) => {
 };
 
 export const deleteTask = async (taskId) => {
+  try {
+    const cur = JSON.parse(localStorage.getItem("att_current_user") || "null");
+    if (cur && Array.isArray(cur.tasks)) {
+      cur.tasks = cur.tasks.filter(t => String(t.id) !== String(taskId));
+      localStorage.setItem("att_current_user", JSON.stringify(cur));
+    }
+  } catch {}
   return apiFetch(`/tasks/${taskId}`, { method: "DELETE" });
 };
 
@@ -932,7 +997,8 @@ export const updateTaskWarningSent = async (userId, taskId) => {
     const tasks = user?.tasks || [];
     const updatedTasks = tasks.map(t => {
       if (t.id === taskId) {
-        return { ...t, warningSentAt: new Date().toISOString() };
+        const nowIso = new Date().toISOString();
+        return { ...t, warningSentAt: nowIso, lastWarningSentAt: nowIso };
       }
       return t;
     });
@@ -947,49 +1013,94 @@ export const subscribeToUserTasks = (userId, callback) => {
   let isMounted = true;
   let lastValidTasks = null;
 
-  // Immediate initialize from cached current user if matching
-  try {
-    const cached = JSON.parse(localStorage.getItem("att_current_user") || "null");
-    if (cached && (cached.uid === userId || cached.id === userId) && Array.isArray(cached.tasks) && cached.tasks.length > 0) {
-      lastValidTasks = cached.tasks;
-      callback(lastValidTasks);
-    }
-  } catch {}
-
   const fetchUserTasks = async () => {
     if (!userId) return;
     try {
       let tasks = null;
-      // 1. Direct user fetch
+      // 1. Direct tasks endpoint from PostgreSQL tasks table (primary)
       try {
-        const user = await apiFetch(`/users/${userId}`);
-        if (user && Array.isArray(user.tasks)) {
-          tasks = user.tasks;
-        }
-      } catch (err) {
-        // Direct route may 404 during rollouts
-      }
+        const directTasks = await apiFetch(`/tasks?assignedTo=${userId}`);
+        if (Array.isArray(directTasks)) {
+          const rawParsed = [];
+          const seen = new Set();
+          for (const dbt of directTasks) {
+            const taskIdStr = String(dbt.id);
+            if (seen.has(taskIdStr)) continue;
+            seen.add(taskIdStr);
 
-      // 2. Direct tasks endpoint
-      if (tasks === null) {
-        try {
-          const directTasks = await apiFetch(`/tasks?assignedTo=${userId}`);
-          if (Array.isArray(directTasks) && directTasks.length > 0) {
-            tasks = directTasks.map(dbt => ({
-              id: String(dbt.id),
+            const meta = (dbt.metadata && typeof dbt.metadata === "object") ? dbt.metadata : {};
+            const durationHours = Number(dbt.duration) || (dbt.duration_minutes ? Number(dbt.duration_minutes) / 60 : 0);
+            let effectiveDeadline = dbt.deadline || meta.deadlineTimestamp || dbt.due_date;
+            if (!effectiveDeadline && durationHours > 0) {
+              const base = dbt.assigned_at || dbt.created_at || Date.now();
+              effectiveDeadline = new Date(new Date(base).getTime() + durationHours * 3600 * 1000).toISOString();
+            }
+
+            rawParsed.push({
+              ...dbt,
+              id: taskIdStr,
               title: dbt.title,
               description: dbt.description || "",
-              project: dbt.project_id || "",
+              project: dbt.project_name || dbt.projectName || dbt.project_id || "",
               completed: dbt.status === "completed" || dbt.status === "Completed",
-              status: dbt.status || "pending",
-              assignedAt: dbt.created_at,
-              assignedBy: dbt.created_by
-            }));
+              status: dbt.status || "new",
+              completionStatus: dbt.completion_status || "pending",
+              duration: durationHours,
+              durationMinutes: dbt.duration_minutes || (durationHours * 60),
+              deadline: effectiveDeadline,
+              startTime: dbt.start_time || meta.startTime,
+              assignedAt: dbt.assigned_at || dbt.created_at,
+              viewedAt: dbt.viewed_at,
+              acknowledgedAt: dbt.acknowledged_at,
+              slaPenaltyApplied: Boolean(dbt.sla_penalty_applied),
+              lastReportedAt: dbt.last_reported_at,
+              timerStartedAt: meta.timerStartedAt || null,
+              attendanceStatus: dbt.employee_attendance_status || "present",
+              isAttendanceLocked: Boolean(dbt.employee_is_admin_locked),
+              penaltyReason: dbt.employee_penalty_reason || null
+            });
+          }
+
+          // Group by title and status, always prioritizing the task with the latest/future extended deadline
+          const sigMap = new Map();
+          const nowMs = Date.now();
+          for (const item of rawParsed) {
+            const statusKey = item.completed ? "completed" : "active";
+            const normTitle = (item.title || "").trim().toLowerCase();
+            const sig = normTitle + "_" + statusKey + "_" + (item.project_id || item.project || "");
+            
+            if (!sigMap.has(sig)) {
+              sigMap.set(sig, item);
+            } else {
+              const existing = sigMap.get(sig);
+              const itemDl = item.deadline ? new Date(item.deadline).getTime() : 0;
+              const existDl = existing.deadline ? new Date(existing.deadline).getTime() : 0;
+              
+              // If current item deadline is in future while existing is expired, prefer item
+              if (itemDl > nowMs && existDl <= nowMs) {
+                sigMap.set(sig, item);
+              } else if (itemDl > existDl) {
+                sigMap.set(sig, item);
+              }
+            }
+          }
+          tasks = Array.from(sigMap.values());
+        }
+      } catch (err) {
+        // Fallback if network blip
+      }
+
+      // 2. Fallback to direct user embedded tasks only if network error occurred
+      if (tasks === null) {
+        try {
+          const user = await apiFetch(`/users/${userId}`);
+          if (user && Array.isArray(user.tasks) && user.tasks.length > 0) {
+            tasks = user.tasks;
           }
         } catch {}
       }
 
-      // 3. Cached current user fallback
+      // 3. Fallback to cached user
       if (tasks === null) {
         const cached = JSON.parse(localStorage.getItem("att_current_user") || "null");
         if (cached && (cached.uid === userId || cached.id === userId) && Array.isArray(cached.tasks) && cached.tasks.length > 0) {
@@ -1015,26 +1126,12 @@ export const subscribeToUserTasks = (userId, callback) => {
   };
   fetchUserTasks();
   const interval = setInterval(fetchUserTasks, 3000);
-
-  const handleLocalSync = () => {
-    fetchUserTasks();
-  };
-  try {
-    window.addEventListener("task-timer-changed", handleLocalSync);
-    window.addEventListener("task-status-changed", handleLocalSync);
-    window.addEventListener("task-sync", handleLocalSync);
-  } catch {}
-
   return () => {
     isMounted = false;
     clearInterval(interval);
-    try {
-      window.removeEventListener("task-timer-changed", handleLocalSync);
-      window.removeEventListener("task-status-changed", handleLocalSync);
-      window.removeEventListener("task-sync", handleLocalSync);
-    } catch {}
   };
 };
+
 
 export const subscribeToTaskReports = (arg, callback) => {
   let isMounted = true;
@@ -1073,7 +1170,7 @@ export const subscribeToTaskReports = (arg, callback) => {
     });
   };
   fetchReports();
-  const interval = setInterval(fetchReports, 4000);
+  const interval = setInterval(fetchReports, 30000);
   return () => {
     isMounted = false;
     clearInterval(interval);
@@ -1566,6 +1663,11 @@ export const approveAndSendPayslips = async (companyId, month, year) => {
   });
 };
 
+export const getEmployeeAttendancePayrollSummary = async (userId, month, year, companyId = "", workingDays = 30) => {
+  const url = `/payroll/attendance-summary?userId=${encodeURIComponent(userId || "")}&month=${encodeURIComponent(month || "")}&year=${encodeURIComponent(year || "")}&companyId=${encodeURIComponent(companyId || "")}&workingDays=${encodeURIComponent(workingDays || 30)}`;
+  return apiFetch(url, { method: "GET" });
+};
+
 // ----------------------------------------------------
 // COMPANIES & WORKSPACES
 // ----------------------------------------------------
@@ -1853,6 +1955,12 @@ export const markNotificationRead = async (notificationId) => {
   }).catch(() => true);
 };
 
+export const deleteNotification = async (notificationId) => {
+  return apiFetch(`/notifications/${notificationId}`, {
+    method: "DELETE"
+  }).catch(() => true);
+};
+
 export const subscribeToDailyReports = (companyId, callback) => {
   let isMounted = true;
   const fetchDaily = () => {
@@ -2052,10 +2160,10 @@ export const getFaceEnrollmentStatus = async (userId = null) => {
   return apiFetch(url);
 };
 
-export const authorizeFaceEnrollment = async (targetUserId) => {
+export const authorizeFaceEnrollment = async (targetUserId, authorized = true) => {
   return apiFetch("/attendance/face/authorize", {
     method: "POST",
-    body: JSON.stringify({ targetUserId })
+    body: JSON.stringify({ targetUserId, authorized })
   });
 };
 
@@ -2107,5 +2215,158 @@ export const reviewVerificationAttempt = async (attemptIdOrObj, decisionArg, not
   });
 };
 
+export const requestFaceReenrollment = async (reason) => {
+  return apiFetch("/attendance/face-reenrollment/request", {
+    method: "POST",
+    body: JSON.stringify({ reason })
+  });
+};
+
+export const getMyFaceReenrollmentRequest = async () => {
+  return apiFetch("/attendance/face-reenrollment/my-request");
+};
+
+export const getFaceReenrollmentRequests = async (status = "") => {
+  const url = status ? `/attendance/face-reenrollment/requests?status=${encodeURIComponent(status)}` : "/attendance/face-reenrollment/requests";
+  return apiFetch(url);
+};
+
+export const approveFaceReenrollmentRequest = async (requestId) => {
+  return apiFetch(`/attendance/face-reenrollment/${encodeURIComponent(requestId)}/approve`, {
+    method: "PUT"
+  });
+};
+
+export const rejectFaceReenrollmentRequest = async (requestId, rejectionReason = "") => {
+  return apiFetch(`/attendance/face-reenrollment/${encodeURIComponent(requestId)}/reject`, {
+    method: "PUT",
+    body: JSON.stringify({ rejectionReason })
+  });
+};
+
 export const db = null;
 export default { apiFetch };
+
+
+// ============================================================================
+// TASK SLA & HOURLY REPORT COMPLIANCE CLIENT LAYER
+// ============================================================================
+
+export const markTaskViewed = async (taskId) => {
+  try {
+    return await apiFetch(`/tasks/${taskId}/view`, { method: "POST" });
+  } catch (e) {
+    console.warn("markTaskViewed error:", e.message);
+  }
+};
+
+export const completeTaskWithSla = async (taskId, completionNotes = "") => {
+  return await apiFetch(`/tasks/${taskId}/complete`, {
+    method: "POST",
+    body: JSON.stringify({ completionNotes })
+  });
+};
+
+export const submitHourlyReport = async (reportData) => {
+  return await apiFetch("/reports/hourly", {
+    method: "POST",
+    body: JSON.stringify(reportData)
+  });
+};
+
+export const getHourlyReports = async (params = {}) => {
+  const query = new URLSearchParams(params).toString();
+  return await apiFetch(`/reports/hourly${query ? `?${query}` : ""}`);
+};
+
+export const revertAttendancePenalty = async (attendanceId, resolutionNotes = "", taskId = null) => {
+  return await apiFetch(`/attendance/${attendanceId}/revert-penalty`, {
+    method: "POST",
+    body: JSON.stringify({ resolutionNotes, taskId })
+  });
+};
+
+export const assignTask = async (taskData) => {
+  return await apiFetch("/tasks", {
+    method: "POST",
+    body: JSON.stringify(taskData)
+  });
+};
+
+export const fetchAllTasks = async (params = {}) => {
+  const query = new URLSearchParams(params).toString();
+  const data = await apiFetch(`/tasks${query ? `?${query}` : ""}`);
+  if (Array.isArray(data)) {
+    const seen = new Set();
+    return data.filter(item => {
+      const id = String(item.id);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+  }
+  return data;
+};
+
+// ==========================================
+// ADMIN ATTENDANCE MONITORING MODULE APIS
+// ==========================================
+
+const toCleanQueryString = (params = {}) => {
+  const clean = {};
+  for (const [key, val] of Object.entries(params)) {
+    if (val !== undefined && val !== null && val !== "") {
+      clean[key] = val;
+    }
+  }
+  return new URLSearchParams(clean).toString();
+};
+
+export const getAttendanceMonitoringSummary = async (params = {}) => {
+  const query = toCleanQueryString(params);
+  return apiFetch(`/attendance-monitoring/summary${query ? `?${query}` : ""}`);
+};
+
+export const getAttendanceMonitoringRecords = async (params = {}) => {
+  const query = toCleanQueryString(params);
+  return apiFetch(`/attendance-monitoring/records${query ? `?${query}` : ""}`);
+};
+
+export const getLiveAttendanceMonitoring = async (params = {}) => {
+  const query = toCleanQueryString(params);
+  return apiFetch(`/attendance-monitoring/live${query ? `?${query}` : ""}`);
+};
+
+export const getEmployeeAttendanceProfile = async (userId, params = 60) => {
+  let query = "";
+  if (typeof params === "object" && params !== null) {
+    query = toCleanQueryString(params);
+  } else {
+    query = `days=${params}`;
+  }
+  return apiFetch(`/attendance-monitoring/employee/${encodeURIComponent(userId)}${query ? `?${query}` : ""}`);
+};
+
+export const getEmployeeAttendanceReportApi = async (userId, params = {}) => {
+  const query = toCleanQueryString(params);
+  return apiFetch(`/attendance-monitoring/employee/${encodeURIComponent(userId)}/report${query ? `?${query}` : ""}`);
+};
+
+export const getAttendanceAnalytics = async (params = {}) => {
+  const query = toCleanQueryString(params);
+  return apiFetch(`/attendance-monitoring/analytics${query ? `?${query}` : ""}`);
+};
+
+export const reviewAttendanceRecordApi = async (recordId, payload) => {
+  return apiFetch(`/attendance-monitoring/record/${encodeURIComponent(recordId)}/review`, {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+};
+
+export const reviewAttendanceRegularizationApi = async (regId, payload) => {
+  return apiFetch(`/attendance-monitoring/regularization/${encodeURIComponent(regId)}/action`, {
+    method: "PATCH",
+    body: JSON.stringify(payload)
+  });
+};

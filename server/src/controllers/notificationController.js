@@ -1,4 +1,5 @@
 import { query } from "../config/db.js";
+import { sendNotificationOnce } from "../services/notificationService.js";
 
 export const getNotifications = async (req, res) => {
   try {
@@ -8,7 +9,7 @@ export const getNotifications = async (req, res) => {
     }
 
     const result = await query(
-      "SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100",
+      "SELECT * FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 500",
       [userId]
     );
 
@@ -21,7 +22,9 @@ export const getNotifications = async (req, res) => {
       type: r.type || "info",
       read: Boolean(r.read),
       link: r.link || "",
-      createdAt: r.created_at
+      createdAt: r.created_at,
+      created_at: r.created_at,
+      timestamp: r.created_at
     }));
 
     res.json(formatted);
@@ -33,39 +36,38 @@ export const getNotifications = async (req, res) => {
 
 export const createNotification = async (req, res) => {
   try {
-    const { userId, title, message, type = "info", link = "" } = req.body;
+    const { userId, title, message, type = "info", link = "", activityType = null, entityId = null } = req.body;
     if (!userId || !title || !message) {
       return res.status(400).json({ error: "userId, title, and message are required." });
     }
 
-    const id = "notif_" + Math.random().toString(36).substr(2, 9) + Date.now().toString(36);
-    const result = await query(
-      `INSERT INTO notifications (id, user_id, title, message, type, read, link)
-       VALUES ($1, $2, $3, $4, $5, false, $6)
-       RETURNING *`,
-      [id, userId, title, message, type, link]
-    );
-
-    const row = result.rows[0];
-    const formatted = {
-      id: row.id,
-      _id: row.id,
-      userId: row.user_id,
-      title: row.title,
-      message: row.message,
-      type: row.type,
-      read: row.read,
-      link: row.link,
-      createdAt: row.created_at
-    };
-
-    // Broadcast live socket event if io is available
     const io = req.app?.get("io");
-    if (io) {
-      io.emit(`notification_${userId}`, formatted);
+    const result = await sendNotificationOnce({
+      userId,
+      title,
+      message,
+      type,
+      link,
+      io,
+      activityType,
+      entityId
+    });
+
+    if (!result) {
+      return res.status(500).json({ error: "Failed to create notification." });
     }
 
-    res.status(201).json(formatted);
+    if (result.duplicate) {
+      return res.json({
+        ...result,
+        _id: result.id,
+        type,
+        read: false,
+        link
+      });
+    }
+
+    return res.status(201).json(result);
   } catch (err) {
     console.error("createNotification error:", err);
     res.status(500).json({ error: "Failed to create notification." });
@@ -100,5 +102,16 @@ export const markAllNotificationsAsRead = async (req, res) => {
   } catch (err) {
     console.error("markAllNotificationsAsRead error:", err);
     res.status(500).json({ error: "Failed to mark all notifications as read." });
+  }
+};
+
+export const deleteNotification = async (req, res) => {
+  try {
+    const { id } = req.params;
+    await query("DELETE FROM notifications WHERE id = $1", [id]);
+    res.json({ success: true, message: "Notification deleted successfully." });
+  } catch (err) {
+    console.error("deleteNotification error:", err);
+    res.status(500).json({ error: "Failed to delete notification." });
   }
 };

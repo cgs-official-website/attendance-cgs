@@ -50,7 +50,12 @@ export const getPayroll = async (req, res) => {
       const gross = Number(row.gross_salary || 0);
       const basic = Number(row.basic_salary || 0);
       const hra = Number(row.hra || 0);
-      const allowances = Number(row.allowances || 0);
+      const allowances = Number(row.allowances !== null && row.allowances !== undefined ? row.allowances : (meta.otherAllowance !== undefined ? meta.otherAllowance : (meta.special || 0)));
+      const otherAllowance = allowances;
+      const basicPercentageSnapshot = meta.basicPercentageSnapshot !== undefined ? Number(meta.basicPercentageSnapshot) : 50;
+      const otherAllowancePercentageSnapshot = meta.otherAllowancePercentageSnapshot !== undefined ? Number(meta.otherAllowancePercentageSnapshot) : 30;
+      const pfPercentageSnapshot = meta.pfPercentageSnapshot !== undefined ? Number(meta.pfPercentageSnapshot) : 12;
+      const esiPercentageSnapshot = meta.esiPercentageSnapshot !== undefined ? Number(meta.esiPercentageSnapshot) : 0.75;
       const pf = Number(row.pf_deduction || 0);
       const esi = Number(row.esi_deduction || 0);
       const pt = Number(row.tax_deduction || 0);
@@ -63,7 +68,8 @@ export const getPayroll = async (req, res) => {
       const lopsDays = Number(meta.lopsDays || 0);
       const tds = Number(meta.tds || 0);
       const insurance = Number(meta.insurance || 0);
-      const special = allowances || Number(meta.special || 0);
+      const special = otherAllowance;
+      const effectiveDate = meta.effectiveDate || "";
       const userMeta = (typeof row.userMetadata === "object" && row.userMetadata !== null) ? row.userMetadata : {};
       const bankAccountNumber = userMeta.bankAccountNumber || userMeta.bankAccount || "";
       const panNumber = userMeta.panNumber || userMeta.pan || "";
@@ -86,10 +92,17 @@ export const getPayroll = async (req, res) => {
         grossSalary: gross,
         gross: gross,
         basicSalary: basic,
+        basicPay: basic,
         basic: basic,
         hra: hra,
-        allowances: allowances,
+        allowances: otherAllowance,
+        otherAllowance: otherAllowance,
         special: special,
+        basicPercentageSnapshot,
+        otherAllowancePercentageSnapshot,
+        pfPercentageSnapshot,
+        esiPercentageSnapshot,
+        effectiveDate,
         pf: pf,
         esi: esi,
         pt: pt,
@@ -130,14 +143,19 @@ export const savePayroll = async (req, res) => {
       gross,
       basicSalary,
       basic,
+      basicPay,
+      basicPercentage,
+      basicPayPercentage,
+      otherAllowancePercentage,
+      otherAllowance,
       hra = 0,
       allowances,
       special,
-      pf = 0,
-      esi = 0,
-      pt = 0,
+      pf,
+      esi,
+      pt,
       tds = 0,
-      insurance = 0,
+      insurance,
       lopAmount = 0,
       lopsDays = 0,
       totalDeductions,
@@ -147,6 +165,7 @@ export const savePayroll = async (req, res) => {
       presentDays = 30,
       workingDays = 30,
       status = "generated",
+      effectiveDate,
       companyId
     } = req.body;
 
@@ -157,26 +176,59 @@ export const savePayroll = async (req, res) => {
       return res.status(400).json({ error: "Employee ID, month, and year are required." });
     }
 
-    const id = `payroll_${targetEmpId}_${month}_${year}`;
+    // Fetch company settings to resolve default percentages and statutory deductions if not provided
+    let companySettings = {};
+    if (targetCompanyId) {
+      const compRes = await query("SELECT settings FROM companies WHERE id = $1", [targetCompanyId]).catch(() => ({ rows: [] }));
+      companySettings = compRes.rows[0]?.settings?.payrollSettings || {};
+    }
+
+    const numBasicPercentage = Number(
+      basicPercentage !== undefined ? basicPercentage :
+      (basicPayPercentage !== undefined ? basicPayPercentage :
+      (companySettings.basicPercentage !== undefined ? companySettings.basicPercentage : 50))
+    );
+    const numOtherAllowancePercentage = Number(
+      otherAllowancePercentage !== undefined ? otherAllowancePercentage :
+      (companySettings.otherAllowancePercentage !== undefined ? companySettings.otherAllowancePercentage : 30)
+    );
 
     const numGross = Number(grossSalary !== undefined ? grossSalary : (gross !== undefined ? gross : 0));
-    const numBasic = Number(basicSalary !== undefined ? basicSalary : (basic !== undefined ? basic : 0));
+    const numBasic = Number(
+      basicSalary !== undefined ? basicSalary :
+      (basicPay !== undefined ? basicPay :
+      (basic !== undefined ? basic : Math.round((numGross * (numBasicPercentage / 100)) * 100) / 100))
+    );
+    const numOtherAllowance = Number(
+      otherAllowance !== undefined ? otherAllowance :
+      (allowances !== undefined ? allowances :
+      (special !== undefined ? special : Math.round((numGross * (numOtherAllowancePercentage / 100)) * 100) / 100))
+    );
     const numHra = Number(hra || 0);
-    const numAllowances = Number(allowances !== undefined ? allowances : (special !== undefined ? special : 0));
-    const numPf = Number(pf || 0);
-    const numEsi = Number(esi || 0);
-    const numPt = Number(pt || 0);
-    const numTds = Number(tds || 0);
-    const numInsurance = Number(insurance || 0);
+
+    const isPfEnabled = companySettings.pf !== false;
+    const isEsiEnabled = companySettings.esi !== false;
+
+    const numPf = pf !== undefined ? Number(pf) : (isPfEnabled ? Math.round((numBasic * 0.12) * 100) / 100 : 0);
+    const numEsi = esi !== undefined ? Number(esi) : ((isEsiEnabled && numGross <= 21000) ? Math.round((numGross * 0.0075) * 100) / 100 : 0);
+    const numPt = 0;
+    const numTds = 0;
+    const numInsurance = 0;
     const numLopAmount = Number(lopAmount || 0);
     const numLopsDays = Number(lopsDays || 0);
     const numPaidDays = Number(paidDays !== undefined ? paidDays : 30);
     const numPresentDays = Number(presentDays !== undefined ? presentDays : 30);
-    const numWorkingDays = Number(workingDays !== undefined ? workingDays : 30);
+    const numWorkingDays = Number(workingDays !== undefined ? workingDays : (companySettings.workingDays || 30));
 
-    const calculatedDeductions = numPf + numEsi + numPt + numTds + numInsurance + numLopAmount;
+    const calculatedDeductions = Math.round((numOtherAllowance + numPf + numEsi + numLopAmount) * 100) / 100;
     const numTotalDeductions = Number(totalDeductions !== undefined ? totalDeductions : calculatedDeductions);
-    const numNet = Number(netSalary !== undefined ? netSalary : (net !== undefined ? net : (numGross - numTotalDeductions)));
+    const calculatedNet = Math.round((numGross - numOtherAllowance - numPf - numEsi) * 100) / 100;
+    if (calculatedNet < 0) {
+      return res.status(400).json({ error: "Net Salary cannot be negative. Deductions exceed gross earnings." });
+    }
+    const numNet = Number(netSalary !== undefined ? netSalary : (net !== undefined ? net : Math.max(0, calculatedNet)));
+
+    const id = `payroll_${targetEmpId}_${month}_${year}`;
 
     const metadata = {
       workingDays: numWorkingDays,
@@ -184,7 +236,14 @@ export const savePayroll = async (req, res) => {
       lopsDays: numLopsDays,
       tds: numTds,
       insurance: numInsurance,
-      special: numAllowances
+      otherAllowance: numOtherAllowance,
+      special: numOtherAllowance,
+      basicPercentageSnapshot: numBasicPercentage,
+      otherAllowancePercentageSnapshot: numOtherAllowancePercentage,
+      pfPercentageSnapshot: 12,
+      esiPercentageSnapshot: 0.75,
+      effectiveDate: effectiveDate || new Date().toISOString().split("T")[0],
+      calculatedAt: new Date().toISOString()
     };
 
     const result = await query(
@@ -209,13 +268,22 @@ export const savePayroll = async (req, res) => {
        RETURNING *`,
       [
         id, targetCompanyId, targetEmpId, month, Number(year), numBasic, numHra,
-        numAllowances, numGross, numPf, numEsi, numPt,
+        numOtherAllowance, numGross, numPf, numEsi, numPt,
         numTotalDeductions, numNet, numPaidDays, numPresentDays, status,
         JSON.stringify(metadata)
       ]
     );
 
     const row = result.rows[0];
+
+    // Synchronize employee's permanent gross_salary in users table so subsequent months and directory stay updated
+    if (numGross > 0) {
+      await query(
+        "UPDATE users SET gross_salary = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+        [numGross, targetEmpId]
+      ).catch(e => console.warn("Failed to update users.gross_salary in savePayroll:", e.message));
+    }
+
     res.status(201).json({
       ...metadata,
       ...row,
@@ -227,7 +295,15 @@ export const savePayroll = async (req, res) => {
       grossSalary: Number(row.gross_salary),
       gross: Number(row.gross_salary),
       basicSalary: Number(row.basic_salary),
+      basicPay: Number(row.basic_salary),
       basic: Number(row.basic_salary),
+      otherAllowance: numOtherAllowance,
+      allowances: numOtherAllowance,
+      special: numOtherAllowance,
+      basicPercentageSnapshot: numBasicPercentage,
+      otherAllowancePercentageSnapshot: numOtherAllowancePercentage,
+      pfPercentageSnapshot: 12,
+      esiPercentageSnapshot: 0.75,
       netSalary: Number(row.net_salary),
       net: Number(row.net_salary),
       pf: Number(row.pf_deduction),
@@ -323,13 +399,29 @@ export const wipeAllPayrolls = async (req, res) => {
 
 export const calculatePayrollBatch = async (req, res) => {
   try {
-    const { companyId, month, year, workingDays = 30 } = req.body;
+    const { companyId, month, year, workingDays } = req.body;
     const isSuperAdmin = req.user?.role?.toLowerCase() === "superadmin";
     const targetCompanyId = (isSuperAdmin && companyId) ? companyId : req.user?.companyId;
 
     if (!month || !year) {
       return res.status(400).json({ error: "Month and Year are required for payroll calculation." });
     }
+
+    // Fetch company payroll settings
+    let companySettings = {};
+    if (targetCompanyId) {
+      const compRes = await query("SELECT settings FROM companies WHERE id = $1", [targetCompanyId]).catch(() => ({ rows: [] }));
+      companySettings = compRes.rows[0]?.settings?.payrollSettings || {};
+    }
+
+    const basicPct = Number(companySettings.basicPercentage !== undefined ? companySettings.basicPercentage : 50);
+    const otherPct = Number(companySettings.otherAllowancePercentage !== undefined ? companySettings.otherAllowancePercentage : 30);
+    const pfEnabled = companySettings.pf !== false;
+    const esiEnabled = companySettings.esi !== false;
+    const ptEnabled = companySettings.pt !== false;
+    const insEnabled = Boolean(companySettings.insurance);
+    const insAmount = Number(companySettings.insuranceAmount || 0);
+    const wDays = Number(workingDays || companySettings.workingDays || 30);
 
     // 1. Fetch all active employees in this company
     let userSql = "SELECT id, name, email, gross_salary, metadata FROM users WHERE role != 'superadmin' AND (metadata->>'status' IS NULL OR metadata->>'status' != 'inactive')";
@@ -345,7 +437,6 @@ export const calculatePayrollBatch = async (req, res) => {
     }
 
     const calculatedRecords = [];
-    const wDays = Number(workingDays) || 30;
 
     for (const emp of employees.rows) {
       const gross = Number(emp.gross_salary || 30000);
@@ -357,52 +448,107 @@ export const calculatePayrollBatch = async (req, res) => {
 
       const attRes = await query(
         `SELECT COUNT(*) as count, status FROM attendance 
-         WHERE user_id = $1 AND date LIKE $2 
+         WHERE user_id = $1 
+           AND (
+             TO_CHAR(date AT TIME ZONE 'UTC', 'YYYY-MM') = $2 
+             OR id LIKE $3
+           )
          GROUP BY status`,
-        [emp.id, `${datePrefix}%`]
+        [emp.id, datePrefix, `${emp.id}_${datePrefix}%`]
       ).catch(() => ({ rows: [] }));
 
+      const leaveRes = await query(
+        `SELECT COALESCE(SUM(total_days::numeric), 0) as approved_leave_days 
+         FROM leave_requests 
+         WHERE user_id = $1 
+           AND status = 'approved'
+           AND (
+             TO_CHAR(start_date AT TIME ZONE 'UTC', 'YYYY-MM') = $2 
+             OR TO_CHAR(end_date AT TIME ZONE 'UTC', 'YYYY-MM') = $2
+           )`,
+        [emp.id, datePrefix]
+      ).catch(() => ({ rows: [{ approved_leave_days: 0 }] }));
+
       let presentCount = 0;
-      let onLeaveCount = 0;
+      let halfDayCount = 0;
+      let attOnLeaveCount = 0;
+      let absentCount = 0;
+
       attRes.rows.forEach(r => {
         const count = Number(r.count || 0);
-        if (r.status === "present") presentCount += count;
-        else if (r.status === "half-day") presentCount += (count * 0.5);
-        else if (r.status === "on-leave") onLeaveCount += count;
+        const st = String(r.status || "").toLowerCase();
+        if (st === "present" || st === "completed" || st === "checked-in" || st === "checked-out" || st === "in-progress" || st === "on-break") {
+          presentCount += count;
+        } else if (st === "half-day") {
+          halfDayCount += count;
+        } else if (st === "on-leave") {
+          attOnLeaveCount += count;
+        } else if (st === "absent") {
+          absentCount += count;
+        }
       });
 
-      const loggedDays = presentCount + onLeaveCount;
-      const paidDays = loggedDays > 0 ? Math.min(wDays, loggedDays) : wDays;
-      const lopsDays = Math.max(0, wDays - paidDays);
+      const approvedLeaveDays = Number(leaveRes.rows[0]?.approved_leave_days || 0);
+      const onLeaveCount = Math.max(attOnLeaveCount, approvedLeaveDays);
+
+      const now = new Date();
+      const currentYear = now.getFullYear();
+      const currentMonthIdx = now.getMonth();
+      const currentDay = now.getDate();
+
+      const isCurrentMonth = Number(year) === currentYear && mIdx === currentMonthIdx;
+      const isPastMonth = Number(year) < currentYear || (Number(year) === currentYear && (mIdx !== -1 && mIdx < currentMonthIdx));
+      const totalDaysInMonth = mIdx !== -1 ? new Date(Number(year), mIdx + 1, 0).getDate() : 30;
+
+      let elapsedDays = 0;
+      if (isPastMonth) {
+        elapsedDays = Math.min(wDays, totalDaysInMonth);
+      } else if (isCurrentMonth) {
+        elapsedDays = Math.min(currentDay, Math.min(wDays, totalDaysInMonth));
+      }
+
+      const accounted = presentCount + (halfDayCount * 0.5) + onLeaveCount;
+      const unrecordedAbsent = Math.max(0, Math.round((elapsedDays - accounted) * 10) / 10);
+      const finalAbsentCount = Math.max(absentCount, unrecordedAbsent);
+
+      // Loss of Pay (LOP) Days = absent days + 0.5 of half-days
+      const lopsDays = Math.round((finalAbsentCount + (halfDayCount * 0.5)) * 10) / 10;
+      const paidDays = Math.max(0, Math.round((wDays - lopsDays) * 10) / 10);
 
       const actualGross = Math.round(((gross / wDays) * paidDays) * 100) / 100;
       const lopAmount = Math.round((gross - actualGross) * 100) / 100;
 
-      const basic = Math.round((gross * 0.5) * 100) / 100;
-      const hra = Math.round((basic * 0.4) * 100) / 100;
-      const special = Math.round(Math.max(0, gross - basic - hra) * 100) / 100;
+      // Master Prompt Formulas:
+      // Basic Pay = Gross Salary * Basic Pay Percentage / 100
+      // Other Allowance = Gross Salary * Other Allowance Percentage / 100
+      const basic = Math.round((gross * (basicPct / 100)) * 100) / 100;
+      const otherAllowance = Math.round((gross * (otherPct / 100)) * 100) / 100;
+      const actualBasic = Math.round((actualGross * (basicPct / 100)) * 100) / 100;
 
-      const actualBasic = Math.round((actualGross * 0.5) * 100) / 100;
-      const pf = Math.round((actualBasic * 0.12) * 100) / 100;
-      const esi = actualGross <= 21000 ? Math.round((actualGross * 0.0075) * 100) / 100 : 0;
+      // Employee PF = Basic Pay * 12 / 100 when enabled
+      const pf = pfEnabled ? Math.round((actualBasic * 0.12) * 100) / 100 : 0;
 
-      let pt = 0;
-      if (actualGross > 75000) pt = 208.33;
-      else if (actualGross > 60000) pt = 170.83;
-      else if (actualGross > 45000) pt = 155;
-      else if (actualGross > 30000) pt = 70.83;
-      else if (actualGross > 21000) pt = 30;
+      // Employee ESI = Gross Salary * 0.75 / 100 when enabled and Gross <= 21,000 wage ceiling
+      const esi = (esiEnabled && actualGross <= 21000) ? Math.round((actualGross * 0.0075) * 100) / 100 : 0;
 
-      const tds = actualGross > 50000 ? Math.round(((actualGross - pf - pt) * 0.05) * 100) / 100 : 0;
-      const totalDeductions = Math.round((pf + esi + pt + tds + lopAmount) * 100) / 100;
-      const netSalary = Math.round(Math.max(0, actualGross - (pf + esi + pt + tds)) * 100) / 100;
+      const pt = 0;
+      const insurance = 0;
+      const tds = 0;
+      const totalDeductions = Math.round((actualOtherAllowance + pf + esi + lopAmount) * 100) / 100;
+      const netSalary = Math.round(Math.max(0, actualGross - actualOtherAllowance - pf - esi) * 100) / 100;
 
       const metadata = {
         workingDays: wDays,
         lopAmount,
         lopsDays,
         tds,
-        special,
+        insurance,
+        otherAllowance,
+        special: otherAllowance,
+        basicPercentageSnapshot: basicPct,
+        otherAllowancePercentageSnapshot: otherPct,
+        pfPercentageSnapshot: 12,
+        esiPercentageSnapshot: 0.75,
         calculatedAt: new Date().toISOString()
       };
 
@@ -428,7 +574,7 @@ export const calculatePayrollBatch = async (req, res) => {
            updated_at = CURRENT_TIMESTAMP`,
         [
           recordId, targetCompanyId, emp.id, month, Number(year),
-          basic, hra, special, gross, pf, esi, pt, totalDeductions, netSalary,
+          basic, 0, otherAllowance, gross, pf, esi, pt, totalDeductions, netSalary,
           paidDays, presentCount || paidDays, JSON.stringify(metadata)
         ]
       );
@@ -442,6 +588,12 @@ export const calculatePayrollBatch = async (req, res) => {
         grossSalary: gross,
         netSalary,
         basicSalary: basic,
+        basicPay: basic,
+        otherAllowance,
+        basicPercentageSnapshot: basicPct,
+        otherAllowancePercentageSnapshot: otherPct,
+        pf,
+        esi,
         totalDeductions,
         paidDays,
         status: "draft"
@@ -547,5 +699,148 @@ export const approvePayrollBatch = async (req, res) => {
     res.status(500).json({ error: "Failed to approve payroll batch." });
   }
 };
+
+/**
+ * Automatically calculate an employee's attendance days, LOP (Loss of Pay) days,
+ * and paid days for a specific payroll month and year directly from daily attendance logs & leave requests.
+ */
+export const getEmployeeAttendancePayrollSummary = async (req, res) => {
+  try {
+    const { userId, employeeId, month, year, companyId, workingDays = 30 } = req.query;
+    const targetUserId = userId || employeeId;
+    if (!targetUserId || !month || !year) {
+      return res.status(400).json({ error: "userId, month, and year are required." });
+    }
+
+    const monthNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+    let mIdx = monthNames.indexOf(String(month).toLowerCase());
+    let monthNumberStr = mIdx !== -1 ? String(mIdx + 1).padStart(2, '0') : String(month).padStart(2, '0');
+    const datePrefix = `${year}-${monthNumberStr}`;
+    const wDays = Number(workingDays) || 30;
+
+    // 0. Check if a saved payroll record already exists for this employee for this month/year
+    const savedPayrollRes = await query(
+      `SELECT * FROM payroll WHERE employee_id = $1 AND month = $2 AND year = $3 LIMIT 1`,
+      [targetUserId, month, Number(year)]
+    ).catch(() => ({ rows: [] }));
+
+    const savedPayroll = savedPayrollRes.rows[0];
+
+    // 1. Fetch attendance records for this month (supporting both local date & UTC date)
+    const attRes = await query(
+      `SELECT id, date, status, check_in, check_out, duration_minutes 
+       FROM attendance 
+       WHERE user_id = $1 
+         AND (
+           TO_CHAR(date, 'YYYY-MM') = $2 
+           OR TO_CHAR(date AT TIME ZONE 'UTC', 'YYYY-MM') = $2 
+           OR id LIKE $3
+         )
+       ORDER BY date ASC`,
+      [targetUserId, datePrefix, `${targetUserId}_${datePrefix}%`]
+    ).catch(() => ({ rows: [] }));
+
+    // 2. Fetch approved leaves for this month
+    const leaveRes = await query(
+      `SELECT COALESCE(SUM(total_days::numeric), 0) as approved_leave_days 
+       FROM leave_requests 
+       WHERE user_id = $1 
+         AND status = 'approved'
+         AND (
+           TO_CHAR(start_date, 'YYYY-MM') = $2 
+           OR TO_CHAR(end_date, 'YYYY-MM') = $2
+           OR TO_CHAR(start_date AT TIME ZONE 'UTC', 'YYYY-MM') = $2 
+           OR TO_CHAR(end_date AT TIME ZONE 'UTC', 'YYYY-MM') = $2
+         )`,
+      [targetUserId, datePrefix]
+    ).catch(() => ({ rows: [{ approved_leave_days: 0 }] }));
+
+    const approvedLeaveDays = Number(leaveRes.rows[0]?.approved_leave_days || 0);
+
+    // Deduplicate attendance by distinct date (YYYY-MM-DD)
+    const dateMap = new Map();
+    attRes.rows.forEach(r => {
+      let dateKey = null;
+      if (typeof r.id === "string") {
+        const idMatch = r.id.match(/\d{4}-\d{2}-\d{2}/);
+        if (idMatch) dateKey = idMatch[0];
+      }
+      if (!dateKey && r.date) {
+        const d = new Date(r.date);
+        dateKey = !isNaN(d.getTime()) ? new Date(d.getTime() + (5.5 * 60 * 60 * 1000)).toISOString().split("T")[0] : String(r.date).split("T")[0];
+      }
+      if (!dateKey) dateKey = r.id;
+      const st = String(r.status || "").toLowerCase();
+      // If day was present, prioritize present over other status
+      if (!dateMap.has(dateKey) || st === "present" || st === "completed" || st === "checked-in" || st === "checked-out" || st === "in-progress" || st === "on-break") {
+        dateMap.set(dateKey, st);
+      }
+    });
+
+    let presentDays = 0;
+    let halfDays = 0;
+    let explicitAbsentDays = 0;
+    let onLeaveDays = 0;
+
+    dateMap.forEach(st => {
+      if (st === "present" || st === "completed" || st === "checked-in" || st === "checked-out" || st === "in-progress" || st === "on-break") {
+        presentDays += 1;
+      } else if (st === "half-day") {
+        halfDays += 1;
+      } else if (st === "on-leave") {
+        onLeaveDays += 1;
+      } else if (st === "absent") {
+        explicitAbsentDays += 1;
+      }
+    });
+
+    const totalApprovedLeave = Math.max(onLeaveDays, approvedLeaveDays);
+
+    // Calculate elapsed days for accurate absent & LOP calculation
+    const now = new Date();
+    const currentYear = now.getFullYear();
+    const currentMonthIdx = now.getMonth();
+    const currentDay = now.getDate();
+
+    const isCurrentMonth = Number(year) === currentYear && mIdx === currentMonthIdx;
+    const isPastMonth = Number(year) < currentYear || (Number(year) === currentYear && (mIdx !== -1 && mIdx < currentMonthIdx));
+    const totalDaysInMonth = mIdx !== -1 ? new Date(Number(year), mIdx + 1, 0).getDate() : 30;
+
+    let elapsedDays = 0;
+    if (isPastMonth) {
+      elapsedDays = Math.min(wDays, totalDaysInMonth);
+    } else if (isCurrentMonth) {
+      // Elapsed days up to today (e.g. on 20.11.2026, 20 days elapsed)
+      elapsedDays = Math.min(currentDay, Math.min(wDays, totalDaysInMonth));
+    }
+
+    const accountedDays = presentDays + (halfDays * 0.5) + totalApprovedLeave;
+    const unrecordedAbsentDays = Math.max(0, Math.round((elapsedDays - accountedDays) * 10) / 10);
+    const calculatedAbsentDays = Math.max(explicitAbsentDays, unrecordedAbsentDays);
+
+    const calculatedLopDays = Math.round((calculatedAbsentDays + (halfDays * 0.5)) * 10) / 10;
+    const calculatedPaidDays = Math.max(0, Math.round((wDays - calculatedLopDays) * 10) / 10);
+
+    res.json({
+      userId: targetUserId,
+      month,
+      year: Number(year),
+      workingDays: wDays,
+      presentDays,
+      halfDays,
+      onLeaveDays: totalApprovedLeave,
+      absentDays: calculatedAbsentDays,
+      lopDays: calculatedLopDays,
+      paidDays: calculatedPaidDays,
+      isSaved: Boolean(savedPayroll),
+      totalLogs: attRes.rows.length,
+      logs: attRes.rows
+    });
+  } catch (err) {
+    console.error("getEmployeeAttendancePayrollSummary error:", err);
+    res.status(500).json({ error: "Failed to calculate employee attendance summary." });
+  }
+};
+
 
 

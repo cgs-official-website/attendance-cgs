@@ -44,9 +44,12 @@ export const getUsers = async (req, res) => {
         company_id: row.company_id,
         shiftStart: row.shift_start,
         shiftEnd: row.shift_end,
-        annualLeaves: Number(row.casual_leave_quota || 25),
-        sickLeaves: Number(row.sick_leave_quota || 10),
-        casualLeaves: Number(row.paid_leave_quota || 6),
+        annualLeaves: row.casual_leave_quota !== null && row.casual_leave_quota !== undefined ? Number(row.casual_leave_quota) : 25,
+        sickLeaves: row.sick_leave_quota !== null && row.sick_leave_quota !== undefined ? Number(row.sick_leave_quota) : 10,
+        casualLeaves: row.paid_leave_quota !== null && row.paid_leave_quota !== undefined ? Number(row.paid_leave_quota) : 6,
+        casual_leave_quota: row.casual_leave_quota !== null && row.casual_leave_quota !== undefined ? Number(row.casual_leave_quota) : 25,
+        sick_leave_quota: row.sick_leave_quota !== null && row.sick_leave_quota !== undefined ? Number(row.sick_leave_quota) : 10,
+        paid_leave_quota: row.paid_leave_quota !== null && row.paid_leave_quota !== undefined ? Number(row.paid_leave_quota) : 6,
         isProjectManager: row.is_project_manager,
         projects: Array.isArray(row.projects) ? row.projects : (meta.projects || []),
         tasks: Array.isArray(meta.tasks) ? meta.tasks : [],
@@ -118,6 +121,10 @@ export const getUserById = async (req, res) => {
       }
     }
 
+    const annualLeaves = u.casual_leave_quota !== null && u.casual_leave_quota !== undefined ? Number(u.casual_leave_quota) : 25;
+    const sickLeaves = u.sick_leave_quota !== null && u.sick_leave_quota !== undefined ? Number(u.sick_leave_quota) : 10;
+    const casualLeaves = u.paid_leave_quota !== null && u.paid_leave_quota !== undefined ? Number(u.paid_leave_quota) : 6;
+
     res.json({
       ...u,
       ...meta,
@@ -127,8 +134,18 @@ export const getUserById = async (req, res) => {
       employee_id: empId,
       companyId: u.company_id,
       company_id: u.company_id,
+      shiftStart: u.shift_start,
+      shiftEnd: u.shift_end,
+      annualLeaves,
+      sickLeaves,
+      casualLeaves,
+      casual_leave_quota: annualLeaves,
+      sick_leave_quota: sickLeaves,
+      paid_leave_quota: casualLeaves,
       projects: Array.isArray(u.projects) && u.projects.length > 0 ? u.projects : (meta.projects || []),
-      tasks: tasksList
+      tasks: tasksList,
+      grossSalary: Number(u.gross_salary || 0),
+      paidDays: Number(u.paid_days || 0)
     });
   } catch (err) {
     console.error("getUserById error:", err);
@@ -224,31 +241,72 @@ export const updateUser = async (req, res) => {
             const proj = t.project || t.projectId || null;
             const targetCompany = targetUser.company_id || req.user?.companyId || "carrezza-global-solutions";
             const assignedBy = t.assignedBy || req.user?.id || null;
+            const durHours = Number(t.duration) || (t.durationMinutes ? Number(t.durationMinutes) / 60 : 0);
+            const assignedAt = t.assignedAt || t.assigned_at || new Date().toISOString();
+            let deadline = t.deadline || t.dueDate || t.due_date || null;
+            if (!deadline && durHours > 0) {
+              const baseMs = new Date(assignedAt).getTime();
+              deadline = new Date(baseMs + durHours * 3600 * 1000).toISOString();
+            }
+            const durationMinutes = durHours > 0 ? Math.round(durHours * 60) : (t.duration_minutes || 60);
 
             await query(
-              `INSERT INTO tasks (id, company_id, title, description, assigned_to, project_id, status, created_by, updated_at)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP)
+              `INSERT INTO tasks (id, company_id, title, description, assigned_to, project_id, status, created_by, due_date, deadline, duration_minutes, assigned_at, updated_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, CURRENT_TIMESTAMP)
                ON CONFLICT (id) DO UPDATE SET
                  status = EXCLUDED.status,
                  title = EXCLUDED.title,
                  description = EXCLUDED.description,
                  assigned_to = EXCLUDED.assigned_to,
                  project_id = COALESCE(EXCLUDED.project_id, tasks.project_id),
+                 due_date = COALESCE(EXCLUDED.due_date, tasks.due_date),
+                 deadline = COALESCE(EXCLUDED.deadline, tasks.deadline),
+                 duration_minutes = COALESCE(EXCLUDED.duration_minutes, tasks.duration_minutes),
+                 assigned_at = COALESCE(tasks.assigned_at, EXCLUDED.assigned_at),
                  updated_at = CURRENT_TIMESTAMP`,
-              [taskId, targetCompany, title, desc, id, proj, status, assignedBy]
-            ).catch(() => {});
+              [taskId, targetCompany, title, desc, id, proj, status, assignedBy, deadline, deadline, durationMinutes, assignedAt]
+            ).catch(err => console.error("Sync task error:", err.message));
+
+            // Auto-unblock employee attendance if deadline extended into future
+            if (deadline && new Date(deadline).getTime() > Date.now()) {
+              await query(
+                `UPDATE tasks 
+                 SET sla_penalty_applied = FALSE, 
+                     overdue = FALSE, 
+                     metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{deadlineTimestamp}', to_jsonb($2::text))
+                 WHERE id = $1`,
+                [taskId, new Date(deadline).toISOString()]
+              ).catch(() => {});
+
+              const io = req.app?.get("io");
+              if (io) {
+                const tPayload = {
+                  id: taskId,
+                  deadline,
+                  due_date: deadline,
+                  dueDate: deadline,
+                  durationMinutes,
+                  sla_penalty_applied: false,
+                  slaPenaltyApplied: false,
+                  overdue: false,
+                  assigned_to: id,
+                  assignedTo: id
+                };
+                io.to(`user_${id}`).emit("task_updated", tPayload);
+                if (targetCompany) io.to(`company_${targetCompany}`).emit("task_updated", tPayload);
+                io.emit("task_updated", tPayload);
+              }
+            }
           }
 
+          // If tasks were removed, delete them from tasks table so employee page reflects deletion immediately
           if (currentTaskIds.length > 0) {
             await query(
-              "DELETE FROM tasks WHERE assigned_to = $1 AND NOT (id = ANY($2))",
-              [id, currentTaskIds]
-            ).catch(() => {});
+              `DELETE FROM tasks WHERE assigned_to = $1 AND id NOT IN (${currentTaskIds.map((_, i) => `$${i + 2}`).join(", ")})`,
+              [id, ...currentTaskIds]
+            ).catch(err => console.error("Error removing deleted tasks:", err.message));
           } else {
-            await query(
-              "DELETE FROM tasks WHERE assigned_to = $1",
-              [id]
-            ).catch(() => {});
+            await query("DELETE FROM tasks WHERE assigned_to = $1", [id]).catch(() => {});
           }
         }
       } catch (syncErr) {
@@ -283,6 +341,9 @@ export const updateUser = async (req, res) => {
 
     const { password_hash, metadata = {}, ...updatedUser } = result.rows[0];
     const meta = metadata && typeof metadata === "object" ? metadata : {};
+    const annualLeaves = updatedUser.casual_leave_quota !== null && updatedUser.casual_leave_quota !== undefined ? Number(updatedUser.casual_leave_quota) : 25;
+    const sickLeaves = updatedUser.sick_leave_quota !== null && updatedUser.sick_leave_quota !== undefined ? Number(updatedUser.sick_leave_quota) : 10;
+    const casualLeaves = updatedUser.paid_leave_quota !== null && updatedUser.paid_leave_quota !== undefined ? Number(updatedUser.paid_leave_quota) : 6;
     res.json({
       ...updatedUser,
       ...meta,
@@ -290,6 +351,14 @@ export const updateUser = async (req, res) => {
       id: updatedUser.id,
       companyId: updatedUser.company_id,
       company_id: updatedUser.company_id,
+      shiftStart: updatedUser.shift_start,
+      shiftEnd: updatedUser.shift_end,
+      annualLeaves,
+      sickLeaves,
+      casualLeaves,
+      casual_leave_quota: annualLeaves,
+      sick_leave_quota: sickLeaves,
+      paid_leave_quota: casualLeaves,
       projects: Array.isArray(updatedUser.projects) ? updatedUser.projects : (meta.projects || []),
       tasks: Array.isArray(meta.tasks) ? meta.tasks : [],
       grossSalary: Number(updatedUser.gross_salary || 0),
@@ -423,20 +492,17 @@ export const deleteUser = async (req, res) => {
     // Check target user
     const checkRes = await client.query("SELECT id, name, email, role, company_id FROM users WHERE id = $1", [id]);
     if (checkRes.rows.length === 0) {
-      client.release();
       return res.status(404).json({ error: "User not found." });
     }
     const target = checkRes.rows[0];
 
     // Cannot delete superadmin unless caller is superadmin
     if (target.role === "superadmin" && !isSuperAdmin) {
-      client.release();
       return res.status(403).json({ error: "Access denied. Cannot delete Superadmin." });
     }
 
     // Tenant check: Admin can only delete users in their own company
     if (!isSuperAdmin && req.user?.companyId && target.company_id && target.company_id !== req.user.companyId) {
-      client.release();
       return res.status(403).json({ error: "Access denied. Cannot delete user from another organization." });
     }
 

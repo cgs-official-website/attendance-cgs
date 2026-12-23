@@ -10,8 +10,10 @@ dotenv.config();
 
 const { Pool } = pg;
 
-const DEFAULT_DB_URL = "postgresql://postgres:REDACTED@HOST:PORT/DATABASE";
-const activeDbUrl = process.env.DATABASE_URL || DEFAULT_DB_URL;
+const activeDbUrl = process.env.DATABASE_URL;
+if (!activeDbUrl) {
+  console.warn("⚠️ DATABASE_URL is not set.");
+}
 
 const pool = new Pool({
   connectionString: activeDbUrl,

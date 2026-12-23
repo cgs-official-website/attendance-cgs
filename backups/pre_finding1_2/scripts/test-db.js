@@ -1,7 +1,19 @@
 import pg from "pg";
+import dotenv from "dotenv";
+import path from "path";
+import { fileURLToPath } from "url";
 
-const url = "postgresql://postgres:REDACTED@HOST:PORT/DATABASE";
-console.log("Connecting to Railway PostgreSQL at kodama.proxy.rlwy.net:52896...");
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.resolve(__dirname, "../../../server/.env") });
+dotenv.config();
+
+const url = process.env.DATABASE_URL;
+if (!url) {
+  console.error("❌ DATABASE_URL environment variable is required.");
+  process.exit(1);
+}
+console.log("Connecting to PostgreSQL using DATABASE_URL...");
 
 const client = new pg.Client({
   connectionString: url,
